@@ -30,7 +30,7 @@ import 'transport.dart';
 part 'cible_ops.dart';
 
 /// Written in the manifest of the backups (the version of pubspec.yaml).
-const appVersion = '1.2.0';
+const appVersion = '1.2.1';
 
 enum Level { step, info, ok, warn, error, detail }
 

@@ -93,7 +93,7 @@ flutter build windows --release
 ```
 
 The app is in `build\windows\x64\runner\Release\Deploiement.exe` (copy the whole folder).
-To use it you need nothing else for sending files; PHP on the PC (XAMPP, Laragon, Wamp — found automatically) for
+To use it you need nothing else for sending files; PHP 8.0 or later on the PC (XAMPP, Laragon, Wamp — found automatically) for
 what touches the local database; Git for Windows for the GitHub part.
 
 ## Tests

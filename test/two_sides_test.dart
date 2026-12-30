@@ -28,7 +28,7 @@ final root = Directory(p.join(Directory.systemTemp.path, 'deploy-two-sides', 'de
       db: DbSettings(host: 'localhost', name: 'shop_prod', user: 'shop_user', pass: 'secret-db'), siteConfig: 'config/db.php');
   final app = AppState(settings: AppSettings(), projects: [Project(id: 'p', name: 'demo-shop', folder: root.path, targets: [t])], persist: false);
   app.health['aaaa'] = true;
-  app.statuses['aaaa'] = {'agent': 10, 'php': '8.2.12'};
+  app.statuses['aaaa'] = {'agent': 11, 'php': '8.2.12'};
   return (app, t);
 }
 

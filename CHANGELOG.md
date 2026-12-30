@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.1 — 2026-12-30
+
+- Fixed: on PHP 8.0 (this PC or a server), "PHP Parse error: syntax error, unexpected identifier "o100644"" stopped the
+  simulation and the deployment. Since 1.1.0 the agent held a number only PHP 8.1 can read. It runs again on PHP 8.0 and
+  later, and a test now checks it.
+- The app uses the first PHP of the PC that is recent enough (PATH, XAMPP, Laragon, Wamp), and says which one is too old
+  when there is no other.
+- Agent version 11. It updates itself at the next simulation or deployment.
+
 ## 1.2.0 — 2026-12-30
 
 - **Database settings of a target** typed in the app can also be written in the site's own config file (`.env`,

@@ -48,15 +48,40 @@ class Local {
   Local(this.settings);
   final AppSettings settings;
 
-  /// php.exe: the one in the settings, else PATH, XAMPP, Laragon, WampServer.
+  /// The oldest PHP the agent runs on.
+  static const minPhp = (8, 0);
+  static final _versions = <String, String?>{};
+
+  /// The version of a php.exe, null when it does not say it.
+  static Future<String?> phpVersion(String exe) async {
+    if (_versions.containsKey(exe)) return _versions[exe];
+    try {
+      final r = await Process.run(exe, ['-n', '-r', 'echo PHP_VERSION;']);
+      return _versions[exe] = RegExp(r'^\d+\.\d+\S*').firstMatch('${r.stdout}'.trim())?[0];
+    } on ProcessException {
+      return _versions[exe] = null;
+    }
+  }
+
+  static bool phpTooOld(String version) {
+    final v = version.split('.').map((x) => int.tryParse(x) ?? 0).toList();
+    return v[0] < minPhp.$1 || (v[0] == minPhp.$1 && v[1] < minPhp.$2);
+  }
+
+  static AgentError _tooOld(String version, String exe) => AgentError(tr(
+      'PHP {version} is too old ({path}): PHP {min} or later is needed on this PC. Choose another php.exe in Settings.',
+      {'version': version, 'path': exe, 'min': '${minPhp.$1}.${minPhp.$2}'}));
+
+  /// php.exe: the one in the settings, else the first recent enough in PATH, XAMPP, Laragon, WampServer.
   Future<String> php() async {
-    if (settings.phpPath.isNotEmpty && await File(settings.phpPath).exists()) return settings.phpPath;
-    final w = await Process.run('where', ['php']);
-    if (w.exitCode == 0) {
-      final first = '${w.stdout}'.split(RegExp(r'\r?\n')).firstWhere((l) => l.trim().isNotEmpty, orElse: () => '');
-      if (first.isNotEmpty) return first.trim();
+    if (settings.phpPath.isNotEmpty && await File(settings.phpPath).exists()) {
+      final v = await phpVersion(settings.phpPath);
+      if (v != null && phpTooOld(v)) throw _tooOld(v, settings.phpPath);
+      return settings.phpPath;
     }
     final candidates = <String>[];
+    final w = await Process.run('where', ['php']);
+    if (w.exitCode == 0) candidates.addAll('${w.stdout}'.split(RegExp(r'\r?\n')).map((l) => l.trim()).where((l) => l.isNotEmpty));
     for (final drive in ['C:', 'D:']) {
       for (final x in ['xampp8', 'xampp']) {
         candidates.add('$drive\\$x\\php\\php.exe');
@@ -69,9 +94,25 @@ class Local {
         }
       }
     }
-    for (final c in candidates) {
-      if (await File(c).exists()) return c;
+    return choosePhp([for (final c in candidates) if (await File(c).exists()) c], phpVersion);
+  }
+
+  /// The first php.exe recent enough; one that does not say its version only when there is no better.
+  static Future<String> choosePhp(List<String> found, Future<String?> Function(String exe) versionOf) async {
+    String? silent;
+    (String, String)? old;
+    for (final c in found) {
+      final v = await versionOf(c);
+      if (v == null) {
+        silent ??= c;
+      } else if (phpTooOld(v)) {
+        old ??= (v, c);
+      } else {
+        return c;
+      }
     }
+    if (silent != null) return silent;
+    if (old != null) throw _tooOld(old.$1, old.$2);
     throw AgentError(tr('PHP was not found on this PC: set the path of php.exe in Settings.'));
   }
 

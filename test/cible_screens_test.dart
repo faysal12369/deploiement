@@ -27,7 +27,7 @@ final settingsFolder = Directory(p.join(Directory.systemTemp.path, 'deploy-scree
   final b = Target(id: 'bbbb', name: 'staging', url: 'http://staging.example.lan/shop', transport: Transport.folder, remotePath: r'\\server\www\shop', environment: 'staging');
   final app = AppState(settings: AppSettings()..backupFolder = settingsFolder.path, projects: [Project(id: 'p', name: 'demo-shop', targets: [a, b])], persist: false);
   app.health['aaaa'] = app.health['bbbb'] = true;
-  app.statuses['aaaa'] = {'agent': 10, 'php': '8.2.12'};
+  app.statuses['aaaa'] = {'agent': 11, 'php': '8.2.12'};
   final now = DateTime(2026, 12, 30, 14, 5);
   void add(Target t, DateTime d, String format, Map<String, dynamic> more) {
     final f = app.backups.free(t, d, format);

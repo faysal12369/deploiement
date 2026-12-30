@@ -156,6 +156,7 @@ const frenchTexts = <String, String>{
   r'''Overview''': r'''Aperçu''',
   r'''PHP''': r'''PHP''',
   r'''PHP cannot write in the project folder ({path}).''': r'''PHP ne peut pas écrire dans le dossier du projet ({path}).''',
+  r'''PHP {version} is too old ({path}): PHP {min} or later is needed on this PC. Choose another php.exe in Settings.''': r'''PHP {version} est trop ancien ({path}) : il faut PHP {min} ou plus récent sur ce PC. Choisissez un autre php.exe dans les Réglages.''',
   r'''PHP was not found on this PC: set the path of php.exe in Settings.''': r'''PHP est introuvable sur ce PC : indiquez le chemin de php.exe dans les Réglages.''',
   r'''PHP {v} on the target: check that your project supports it.''': r'''PHP {v} sur la cible : vérifiez que votre projet le supporte.''',
   r'''Package ready: {n} files, {mb} MB.''': r'''Paquet prêt : {n} fichiers, {mb} Mo.''',

@@ -47,7 +47,7 @@ declare(strict_types=1);
 
 const TOKEN_SHA256  = '{{TOKEN_SHA256}}';   // written by the app when it places the agent
 const PRIVATE_DIR   = '{{PRIVATE_DIR}}';    // relative to this folder: ".deploy", "../.deploy-myshop"…
-const AGENT_VERSION = 10;
+const AGENT_VERSION = 11;
 const WORK_SECONDS  = 15.0;                 // work per request; long tasks resume where they stopped
 /** Columns that name a row when two databases are compared, the first present wins (after the key). */
 const DP_LABELS = ['numero', 'code', 'raison_sociale', 'nom', 'name', 'title', 'titre', 'intitule', 'libelle', 'label',
@@ -1311,7 +1311,7 @@ final class DpZip
             self::put($this->z, pack('PP', $size, $csize));
         }
         fseek($this->z, $end);
-        $this->central($name, $at, $method, $time, $crc, $csize, $size, (0o100644 << 16));
+        $this->central($name, $at, $method, $time, $crc, $csize, $size, (0100644 << 16));
         $this->s['pos'] = $end;
         return ['size' => $size, 'sha256' => hash_final($sha)];
     }
@@ -1325,7 +1325,7 @@ final class DpZip
         $b = pack('Vvvv', 0x04034b50, 20, 0x0800, 0) . $time . pack('VVVvv', $crc, strlen($text), strlen($text), strlen($name), 0) . $name . $text;
         self::put($this->z, $b);
         $this->s['pos'] += strlen($b);
-        $this->central($name, $at, 0, $time, $crc, strlen($text), strlen($text), (0o100644 << 16));
+        $this->central($name, $at, 0, $time, $crc, strlen($text), strlen($text), (0100644 << 16));
     }
 
     public function addFolder(string $name): void
@@ -1336,7 +1336,7 @@ final class DpZip
         $b = pack('Vvvv', 0x04034b50, 20, 0x0800, 0) . $time . pack('VVVvv', 0, 0, 0, strlen($name), 0) . $name;
         self::put($this->z, $b);
         $this->s['pos'] += strlen($b);
-        $this->central($name, $at, 0, $time, 0, 0, 0, (0o40755 << 16) | 0x10);
+        $this->central($name, $at, 0, $time, 0, 0, 0, (040755 << 16) | 0x10);
     }
 
     /** The size the archive will have once texts of these [name => length] are added and it is closed. */
