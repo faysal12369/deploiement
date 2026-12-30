@@ -15,15 +15,10 @@ import 'package:deploiement/models.dart';
 import 'package:deploiement/operations.dart';
 import 'package:deploiement/results.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-final src = Directory(p.join(Directory.systemTemp.path, 'deploiement-tables'));
-const targetDir = r'C:\xampp8\htdocs\TABLES_DEMO';
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
+final src = Directory(p.join(Directory.systemTemp.path, 'deploiement-tables'));
+final targetDir = '$htdocs\\TABLES_DEMO';
 
 Future<String> columns(String table) => sql(
     "SELECT GROUP_CONCAT(CONCAT(COLUMN_NAME, ' ', COLUMN_TYPE) ORDER BY ORDINAL_POSITION SEPARATOR ', ') FROM information_schema.COLUMNS "

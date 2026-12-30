@@ -60,3 +60,6 @@ app.*.map.json
 # A project's own settings never go to Git
 .env
 *.local.php
+
+# Backups of the targets (whole databases): never in Git
+/backups/

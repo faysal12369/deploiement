@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.1.0 — 2026-12-30
+
+- **Backups** tab of a target: export its database (`.sql`) or its database and files (`.zip` with a manifest and
+  checksums) to this PC; the target is only read. History with size, tables, files, duration, status and errors; copy,
+  check, delete. "Backups" in the side panel lists those of every target.
+- **Restore** a `.zip` or `.sql` on any target: checks on the PC and on the server, preview of the tables and files that
+  change, database and files / database only / files only, the name of the target typed to confirm. A recovery point is
+  made first and put back when a step fails; a finished restoration can be undone.
+- **Files** tab of a target: folders, path, back and forward, search, sorting, multiple selection, keyboard, drag and
+  drop (also from the Windows Explorer), send, download, rename, move, a bin. Limited to the project folder; files that
+  hold passwords are neither shown nor changed.
+- New look, the same on every page; each target has an environment (production, staging, test, development).
+- At the end of a deployment a window says whether it succeeded, and the taskbar flashes.
+- Settings kept outside the program folder are now in `%APPDATA%\Deploiement Public`. Settings of another installation
+  (also those of 1.0) are no longer taken over by themselves: the first page offers to copy them.
+- Agent version 10. It updates itself at the next test or simulation.
+
 ## 1.0.1 — 2026-11-19
 
 - "Save the agent to a file" asks where to save it (the project folder of the server, a USB key…), keeps the name

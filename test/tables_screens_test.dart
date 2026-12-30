@@ -1,10 +1,8 @@
 // The screens of "structure / data per table": the block of the project page (two boxes per table, the data options
 // only with "Data") and what a simulation shows for the structure of the chosen tables.
 // Run: flutter test test/tables_screens_test.dart --update-goldens
-import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:deploiement/app_state.dart';
 import 'package:deploiement/dialogs.dart';
@@ -18,20 +16,7 @@ import 'package:deploiement/results.dart';
 import 'package:deploiement/theme.dart';
 import 'package:deploiement/widgets.dart';
 
-Future<void> fonts() async {
-  Future<void> load(String family, List<String> files) async {
-    final l = FontLoader(family);
-    for (final f in files.where((f) => File(f).existsSync())) {
-      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
-    }
-    await l.load();
-  }
-
-  await load('Segoe UI', [r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeuib.ttf']);
-  await load('Bahnschrift', [r'C:\Windows\Fonts\bahnschrift.ttf']);
-  await load('Cascadia Mono', [r'C:\Windows\Fonts\CascadiaMono.ttf', r'C:\Windows\Fonts\consola.ttf']);
-  await load('MaterialIcons', [r'D:\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf']);
-}
+import 'support.dart';
 
 void main() {
   Git.offline = true;
@@ -102,7 +87,7 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       theme: buildTheme(Brightness.light),
       debugShowCheckedModeBanner: false,
-      home: Scaffold(body: Padding(padding: const EdgeInsets.all(24), child: Section('Structure des tables choisies', icon: Icons.table_chart_outlined, child: TableChanges(changes)))),
+      home: Scaffold(body: Padding(padding: const EdgeInsets.all(24), child: Section('Structure des tables choisies', child: TableChanges(changes)))),
     ));
     await tester.pumpAndSettle();
     expect(find.text('créée'), findsOneWidget);

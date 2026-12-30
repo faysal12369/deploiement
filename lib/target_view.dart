@@ -4,30 +4,31 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import 'app_state.dart';
+import 'attention.dart';
+import 'auto_save.dart';
 import 'db_compare_view.dart';
 import 'dialogs.dart';
 import 'git.dart' show kGitHub;
-import 'motion.dart';
 import 'i18n.dart';
 import 'models.dart';
 import 'operations.dart';
 import 'pickers.dart';
 import 'report_view.dart';
+import 'restore_view.dart' show PendingRestore;
 import 'sql_view.dart';
 import 'result_view.dart';
 import 'results.dart' show DeployParts;
+import 'target_frame.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
 class TargetPage extends StatefulWidget {
-  const TargetPage(this.app, this.project, this.target, {super.key, this.settings = false});
+  const TargetPage(this.app, this.project, this.target, {super.key});
   final AppState app;
   final Project project;
   final Target target;
-  final bool settings;
   @override
   State<TargetPage> createState() => _TargetPageState();
 }
@@ -36,6 +37,13 @@ class _TargetPageState extends State<TargetPage> {
   AppState get app => widget.app;
   Project get pr => widget.project;
   Target get t => widget.target;
+  final scroll = ScrollController();
+
+  @override
+  void dispose() {
+    scroll.dispose();
+    super.dispose();
+  }
 
   // ---------------------------------------------------------------------------------------------------------------
   //  Actions
@@ -90,11 +98,26 @@ class _TargetPageState extends State<TargetPage> {
       if (r == null || !mounted) return;
     }
     final pkg = r.package;
+    final started = DateTime.now();
     final done = await app.run(t, (o) => o.deploy(pr, t, package: pkg, parts: parts));
     app.reports.remove(t.id);
     app.activityOpen = false;
     app.changed();
-    if (done != null) app.notify(tr('"{name}" is up to date.', {'name': t.name}));
+    // The end, said so it cannot be missed (26/11/2026: "I don't see when the deployment is finished or not"): the
+    // taskbar flashes when the window is behind, the page goes back to its top where the result is, and a dialog says
+    // finished or failed until OK — also when another page was opened meanwhile.
+    final last = app.lastResult[t.id]; // a failed deployment leaves its result there (an older one: not this time)
+    final res = done ?? (last != null && !last.time.isBefore(started) ? last : null);
+    if (res == null && app.errors[t.id] == null) return; // it did not start (another operation was running)
+    Attention.call(ok: done != null);
+    if (mounted && scroll.hasClients) {
+      unawaited(scroll.animateTo(0, duration: const Duration(milliseconds: 350), curve: Curves.easeOutCubic));
+    }
+    final ctx = app.navigatorKey.currentContext;
+    if (ctx != null && ctx.mounted) {
+      app.messengerKey.currentState?.hideCurrentSnackBar(); // the error, if any, is in the dialog
+      await showDeployEnd(ctx, target: t.name, r: res, error: app.errors[t.id]);
+    }
   }
 
   Future<void> _test() async {
@@ -163,24 +186,6 @@ class _TargetPageState extends State<TargetPage> {
     });
   }
 
-  Future<void> _backup() async {
-    await app.run(t, (o) async {
-      await o.backup(t);
-      return true;
-    });
-  }
-
-  Future<void> _restore() async {
-    final list = await app.run(t, (o) => o.backups(t));
-    if (list == null || !mounted) return;
-    final c = await chooseBackup(context, t, list);
-    if (c == null) return;
-    await app.run(t, (o) async {
-      await o.restore(t, db: c.$1, files: c.$2);
-      return true;
-    });
-  }
-
   /// A copy of the target on this PC to work on — production is only read.
   Future<void> _clone() async {
     final c = await chooseClone(context, app, pr, t);
@@ -195,13 +200,10 @@ class _TargetPageState extends State<TargetPage> {
     app.notify(tr('Clone ready: {url}', {'url': clone.baseUrl}), text: tr('Production was not changed. Deploy your work here first, then to "{name}".', {'name': t.name}));
   }
 
-  void _open() => Process.start('rundll32', ['url.dll,FileProtocolHandler', '${t.baseUrl}/']);
-
   // ---------------------------------------------------------------------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
-    if (widget.settings) return TargetSettings(app, pr, t);
     final busy = app.busy;
     final missing = t.missingSettings();
     VoidCallback? on(VoidCallback f) => busy ? null : f;
@@ -209,47 +211,18 @@ class _TargetPageState extends State<TargetPage> {
     final ty = Ty.of(context);
     final report = app.reports[t.id];
     final status = app.statuses[t.id];
-    final err = app.errors[t.id];
-    final known = report?.status ?? status;
-    final agent = (known?['agent'] as num?)?.toInt();
-    final php = known?['php'] as String?;
     final result = app.lastResult[t.id];
     final history = app.history[t.id] ?? const [];
-    return PageFrame(
-      kicker: pr.name,
-      title: t.name,
-      top: busy ? const LinearProgressIndicator() : null,
-      subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Wrap(spacing: 6, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
-          StatusMark(app.health[t.id], withText: true),
-          if (t.cloneOf.isNotEmpty) Tag(tr('Clone of "{name}"', {'name': t.cloneOf}), icon: Icons.content_copy, color: ty.p.changed),
-          if (agent != null) Tag(tr('agent {v}', {'v': agent}), icon: Icons.memory, color: agent < 4 ? ty.p.accent : null),
-          if (php != null) Tag('PHP $php'),
-          Tag(t.transport.label, icon: Icons.swap_horiz),
-          if (t.hasUrl)
-            InkWell(
-              borderRadius: BorderRadius.circular(20),
-              onTap: _open,
-              child: Tag(t.baseUrl, icon: Icons.open_in_new, color: ty.p.accent),
-            )
-          else
-            Tag(tr('No address yet'), color: ty.p.accent),
-        ]),
-        if (t.lastAction.isNotEmpty || t.remotePath.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text([if (t.remotePath.isNotEmpty) t.remotePath, if (t.lastAction.isNotEmpty) t.lastAction].join('   ·   '),
-                style: ty.small, overflow: TextOverflow.ellipsis),
-          ),
-      ]),
+    return TargetFrame(
+      app,
+      pr,
+      t,
+      section: '',
+      controller: scroll,
       actions: [
-        TextButton(key: const ValueKey('target-settings'), onPressed: on(() => app.go('t:${t.id}:settings')), child: Text(tr('Settings'))),
         OutlinedButton(key: const ValueKey('target-simulate'), onPressed: need(_simulate), child: Text(tr('Simulate'))),
         FilledButton(key: const ValueKey('target-deploy'), onPressed: need(_deploy), child: Text(tr('Deploy'))),
         MoreMenu(buttonKey: const ValueKey('target-more'), [
-          (tr('Back up now'), need(_backup)),
-          (tr('Restore a backup…'), need(_restore)),
-          ('-', null),
           (tr('Test connection'), need(_test)),
           if (t.transport != Transport.agentOnly) (tr('Place the agent'), need(_placeAgent)),
           (tr('Save the agent to a file'), on(_saveAgent)),
@@ -260,7 +233,7 @@ class _TargetPageState extends State<TargetPage> {
           (tr('Install…'), need(_install)),
           (tr('Replace the database…'), need(_replaceDb)),
           ('-', null),
-          (tr('Open the site'), t.hasUrl ? _open : null),
+          (tr('Open the site'), t.hasUrl ? t.open : null),
           ('-', null),
           (tr('Delete this target…'), on(() => askRemoveTarget(context, app, pr, t))),
         ]),
@@ -290,6 +263,7 @@ class _TargetPageState extends State<TargetPage> {
               child: FilledButton(key: const ValueKey('install-missing-db'), onPressed: on(_install), child: Text(tr('Install…'))),
             ),
           ),
+        if (!busy) PendingRestore(app, t),
         if (app.watchProblems[t.id] case final problems? when !busy)
           Notice(
             color: ty.p.removed,
@@ -298,21 +272,7 @@ class _TargetPageState extends State<TargetPage> {
             text: problems.map((x) => x.text).join('\n'),
             action: OutlinedButton(onPressed: () => app.go('settings'), child: Text(tr('Email alerts…'))),
           ),
-        if (busy && app.busyTarget == t.id)
-          WorkingPanel(app)
-        else if (busy)
-          Notice(color: ty.p.accent, icon: Icons.hourglass_top, title: tr('Working…'), text: tr('Another target is being worked on: wait for it to finish.'))
-        else if (err != null)
-          Notice(
-            color: ty.p.removed,
-            icon: Icons.error_outline,
-            title: tr('Last action failed'),
-            text: err,
-            onClose: () {
-              app.errors.remove(t.id);
-              app.changed();
-            },
-          ),
+        TargetProgress(app, t),
         if (report != null)
           ReportView(report, app: app, project: pr, target: t, key: ValueKey(report.time))
         else if (result != null)
@@ -334,7 +294,6 @@ class _TargetPageState extends State<TargetPage> {
     Widget step(int n, String title, String text, Widget? button) => StepRow(n, title, text, button: button);
     return Section(
       tr('Getting started'),
-      icon: Icons.flag_outlined,
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         step(
           1,
@@ -374,7 +333,6 @@ class StatusView extends StatelessWidget {
     final lim = ((s['limits'] as Map?) ?? {}).cast<String, dynamic>();
     return Section(
       tr('Target status'),
-      icon: Icons.monitor_heart_outlined,
       meta: tr('What the agent answered.'),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Fact('PHP', '${s['php']}  ·  ${s['os']}  ·  ${s['server']}',
@@ -395,85 +353,6 @@ class StatusView extends StatelessWidget {
 }
 
 // =====================================================================================================================
-//  Activity (log)
-// =====================================================================================================================
-
-class ActivityView extends StatelessWidget {
-  const ActivityView(this.app, {super.key});
-  final AppState app;
-
-  @override
-  Widget build(BuildContext context) {
-    final log = app.journal;
-    final ty = Ty.of(context);
-    return ListenableBuilder(
-      listenable: log,
-      builder: (context, _) => Section(
-        tr('Activity'),
-        icon: Icons.terminal,
-        meta: log.lines.isEmpty ? tr('Nothing yet.') : log.lines.last.text,
-        trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-          if (app.activityOpen && log.lines.isNotEmpty) ...[
-            SmallButton(tr('Copy'), onPressed: () {
-              Clipboard.setData(ClipboardData(text: log.asText()));
-              app.notify(tr('Log copied.'));
-            }),
-            SmallButton(tr('Clear'), onPressed: log.clear),
-          ],
-          SmallButton(app.activityOpen ? tr('Hide') : tr('Show'), onPressed: () {
-            app.activityOpen = !app.activityOpen;
-            app.changed();
-          }),
-        ]),
-        child: !app.activityOpen
-            ? const SizedBox()
-            : Container(
-                margin: const EdgeInsets.only(top: 12),
-                height: 340,
-                padding: const EdgeInsets.fromLTRB(14, 4, 8, 4),
-                decoration: BoxDecoration(color: ty.p.sunken, borderRadius: BorderRadius.circular(8), border: Border.all(color: ty.p.rule)),
-                child: log.lines.isEmpty
-                    ? Padding(padding: const EdgeInsets.only(top: 8), child: Text(tr('Nothing yet.'), style: ty.mono(color: ty.p.faint)))
-                    : ListView.builder(
-                        reverse: true,
-                        itemCount: log.lines.length,
-                        itemBuilder: (_, i) => _line(context, log.lines[log.lines.length - 1 - i]),
-                      ),
-              ),
-      ),
-    );
-  }
-
-  Widget _line(BuildContext context, LogLine l) {
-    final ty = Ty.of(context);
-    final p = ty.p;
-    final (String mark, Color color) = switch (l.level) {
-      Level.step => ('▸', p.ink),
-      Level.ok => ('✓', p.added),
-      Level.warn => ('!', p.accent),
-      Level.error => ('✗', p.removed),
-      Level.info => ('·', p.muted),
-      Level.detail => (' ', p.muted),
-    };
-    final time = '${l.time.hour.toString().padLeft(2, '0')}:${l.time.minute.toString().padLeft(2, '0')}:${l.time.second.toString().padLeft(2, '0')}';
-    return Padding(
-      padding: EdgeInsets.only(top: l.level == Level.step ? 8 : 0),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        SizedBox(width: 70, child: Text(time, style: ty.mono(size: 12, color: p.faint))),
-        SizedBox(width: 18, child: Text(mark, style: ty.mono(size: 12, color: color, weight: FontWeight.w700))),
-        Expanded(
-          child: Text(l.level == Level.detail ? '  ${l.text}' : l.text,
-              style: ty.mono(
-                  size: 12,
-                  color: l.level == Level.detail ? p.muted : (l.level == Level.error ? p.removed : p.ink),
-                  weight: l.level == Level.step ? FontWeight.w700 : FontWeight.w400)),
-        ),
-      ]),
-    );
-  }
-}
-
-// =====================================================================================================================
 //  Target settings
 // =====================================================================================================================
 
@@ -486,8 +365,11 @@ class TargetSettings extends StatefulWidget {
   State<TargetSettings> createState() => _TargetSettingsState();
 }
 
-class _TargetSettingsState extends State<TargetSettings> {
+class _TargetSettingsState extends State<TargetSettings> with AutoSave {
+  @override
+  AppState get app => widget.app;
   late Target t = widget.target.copy();
+  @override
   late final c = <String, TextEditingController>{
     'name': TextEditingController(text: t.name),
     'url': TextEditingController(text: t.url),
@@ -506,71 +388,10 @@ class _TargetSettingsState extends State<TargetSettings> {
   late bool autoDb = !t.db.isSet;
   bool showPass = false;
 
-  // ---- every change is saved by itself: a moment later, on leaving the page, on closing the app
-  Timer? _autoTimer;
-  bool _dirty = false;
-  final saved = ValueNotifier<bool?>(null); // the mark next to the title: null nothing changed, false saving, true saved
-  final _texts = <String, String>{};
-
-  @override
-  void initState() {
-    super.initState();
-    for (final e in c.entries) {
-      _texts[e.key] = e.value.text;
-      e.value.addListener(() {
-        if (_texts[e.key] == e.value.text) return; // only the cursor moved
-        _texts[e.key] = e.value.text;
-        _later();
-      });
-    }
-    widget.app.flushers.add(_flushQuietly);
-  }
-
-  void _later() {
-    _dirty = true;
-    saved.value = false;
-    _autoTimer?.cancel();
-    _autoTimer = Timer(const Duration(milliseconds: 700), _flush);
-  }
-
-  void _flush() {
-    _autoTimer?.cancel();
-    if (!_dirty || !mounted) return;
-    _dirty = false;
-    _apply();
-    widget.app.save();
-    saved.value = true;
-  }
-
-  /// When leaving the page or closing the app: written to disk without redrawing anything.
-  void _flushQuietly() {
-    _autoTimer?.cancel();
-    if (!_dirty) return;
-    _dirty = false;
-    _apply();
-    widget.app.persistQuietly();
-  }
-
-  @override
-  void setState(VoidCallback fn) {
-    super.setState(fn);
-    _later();
-  }
-
-  @override
-  void dispose() {
-    _flushQuietly();
-    widget.app.flushers.remove(_flushQuietly);
-    saved.dispose();
-    for (final x in c.values) {
-      x.dispose();
-    }
-    super.dispose();
-  }
-
   /// What is on the screen into the target (an empty name keeps the previous one; an address that is not complete
   /// yet is kept as typed: the target page says what is still missing).
-  void _apply() {
+  @override
+  void apply() {
     final name = c['name']!.text.trim();
     widget.target
       ..name = name.isEmpty ? widget.target.name : name
@@ -585,6 +406,7 @@ class _TargetSettingsState extends State<TargetSettings> {
       ..db = autoDb
           ? DbSettings(host: 'localhost', user: '')
           : DbSettings(host: c['dbHost']!.text.trim(), port: c['dbPort']!.text.trim(), name: c['dbName']!.text.trim(), user: c['dbUser']!.text.trim(), pass: c['dbPass']!.text)
+      ..environment = t.environment
       ..files = [for (final f in t.files) if (f.local.trim().isNotEmpty && f.remote.trim().isNotEmpty) f]
       ..agentName = t.agentName
       ..token = t.token;
@@ -592,7 +414,7 @@ class _TargetSettingsState extends State<TargetSettings> {
   }
 
   Future<void> _remove() async {
-    _flushQuietly(); // what was just typed goes with it, and comes back with "Undo"
+    flushQuietly(); // what was just typed goes with it, and comes back with "Undo"
     await askRemoveTarget(context, widget.app, widget.project, widget.target);
   }
 
@@ -601,23 +423,23 @@ class _TargetSettingsState extends State<TargetSettings> {
     final remote = t.transport.remote;
     final ty = Ty.of(context);
     void back() => widget.app.go('t:${widget.target.id}');
-    return PageFrame(
-      kicker: '${widget.project.name}  /  ${widget.target.name}',
-      onBack: back,
-      title: tr('Settings'),
+    return TargetFrame(
+      widget.app,
+      widget.project,
+      widget.target,
+      section: 'settings',
       actions: [
         AutoSaveMark(saved),
         FilledButton(
           key: const ValueKey('target-settings-done'),
           onPressed: () {
-            _flush();
+            flush();
             back();
           },
           child: Text(tr('Done')),
         ),
       ],
       children: [
-        const SizedBox(height: 12),
         FormBlock(
           title: tr('Target'),
           description: tr('Its name in this app and the address of the project.'),
@@ -627,7 +449,11 @@ class _TargetSettingsState extends State<TargetSettings> {
                 monospace: true,
                 placeholder: 'https://example.com',
                 help: tr('What you type in a browser: https://example.com, https://example.com/app, http://192.168.1.10/shop')),
-          ], widths: const [200, -1]),
+            Choice<String>(tr('Environment'),
+                value: Target.environments.contains(t.environment) ? t.environment : '',
+                items: [for (final e in ['', ...Target.environments]) (e, Target.environmentLabel(e), true)],
+                onChanged: (v) => setState(() => t.environment = v)),
+          ], widths: const [200, -1, 170]),
         ),
         FormBlock(
           title: tr('File transfer'),
@@ -692,7 +518,7 @@ class _TargetSettingsState extends State<TargetSettings> {
           child: t.files.isEmpty
               ? Text(tr('None.'), style: ty.small)
               : Column(children: [
-                  for (final (i, f) in t.files.indexed) _TargetFileRow(f, key: ValueKey(f), onChanged: _later, onRemove: () => setState(() => t.files.removeAt(i))),
+                  for (final (i, f) in t.files.indexed) _TargetFileRow(f, key: ValueKey(f), onChanged: saveLater, onRemove: () => setState(() => t.files.removeAt(i))),
                 ]),
         ),
         FormBlock(
@@ -785,94 +611,6 @@ class _TargetFileRowState extends State<_TargetFileRow> {
           ),
           IconButton(tooltip: tr('Remove'), icon: const Icon(Icons.close, size: 16), onPressed: widget.onRemove),
         ]),
-      ),
-    );
-  }
-}
-
-/// While an operation runs: the loader, what is being done (each step slides in), the steps already done, the time.
-class WorkingPanel extends StatefulWidget {
-  const WorkingPanel(this.app, {super.key});
-  final AppState app;
-  @override
-  State<WorkingPanel> createState() => _WorkingPanelState();
-}
-
-class _WorkingPanelState extends State<WorkingPanel> {
-  late final Timer tick = Timer.periodic(const Duration(seconds: 1), (_) => mounted ? setState(() {}) : null);
-
-  @override
-  void initState() {
-    super.initState();
-    tick; // starts the clock
-  }
-
-  @override
-  void dispose() {
-    tick.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final app = widget.app;
-    final ty = Ty.of(context);
-    final p = ty.p;
-    final since = app.busySince ?? DateTime.now();
-    final s = DateTime.now().difference(since).inSeconds;
-    return Appear(
-      child: AppCard(
-        padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
-        child: ListenableBuilder(
-          listenable: app.journal,
-          builder: (context, _) {
-            final lines = [for (final l in app.journal.lines) if (since.difference(l.time).inMilliseconds <= 500) l];
-            final title = lines.where((l) => l.level == Level.step).map((l) => l.text).lastOrNull ?? tr('Working…');
-            final now = app.journal.current ?? lines.where((l) => l.level != Level.detail).map((l) => l.text).lastOrNull ?? '';
-            final done = lines.where((l) => l.level == Level.ok).toList();
-            return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const DeployLoader(),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(children: [
-                    Flexible(child: Text(title, style: ty.cardTitle, maxLines: 2, overflow: TextOverflow.ellipsis)),
-                    const SizedBox(width: 10),
-                    const Dots(),
-                  ]),
-                  const SizedBox(height: 6),
-                  AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 260),
-                    layoutBuilder: (current, previous) => current ?? const SizedBox(), // the new step replaces the old one
-                    transitionBuilder: (child, a) => FadeTransition(
-                      opacity: a,
-                      child: SlideTransition(position: Tween(begin: const Offset(0, .4), end: Offset.zero).animate(a), child: child),
-                    ),
-                    child: Text(now, key: ValueKey(now), maxLines: 1, overflow: TextOverflow.ellipsis, style: ty.mono(size: 12.5, color: p.muted)),
-                  ),
-                  if (done.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    for (final l in done.reversed.take(4).toList().reversed)
-                      Appear(
-                        key: ValueKey(l),
-                        dy: 6,
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 2),
-                          child: Row(children: [
-                            Icon(Icons.check_circle, size: 14, color: p.added),
-                            const SizedBox(width: 8),
-                            Expanded(child: Text(l.text, style: ty.small, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                          ]),
-                        ),
-                      ),
-                  ],
-                ]),
-              ),
-              const SizedBox(width: 12),
-              Text(s < 60 ? '$s s' : '${s ~/ 60} min ${s % 60} s', style: ty.figure(size: 13, color: p.faint)),
-            ]);
-          },
-        ),
       ),
     );
   }

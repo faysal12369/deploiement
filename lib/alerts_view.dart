@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 
 import 'app_state.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'models.dart';
 import 'theme.dart';
 import 'watch.dart';
@@ -110,7 +111,6 @@ class _AlertsBlockState extends State<AlertsBlock> {
         for (final t in pr.targets)
           if (app.watchProblems[t.id] case final list?) for (final x in list) '${t.name}: ${x.text}',
     ];
-    String two(int n) => n.toString().padLeft(2, '0');
     final last = s.lastCheck;
     return FormBlock(
       title: tr('Email alerts'),

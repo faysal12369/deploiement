@@ -43,7 +43,7 @@ class _ReportFilesState extends State<ReportFiles> {
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: on ? p0.ink : Colors.transparent, width: 2))),
           child: Text.rich(TextSpan(children: [
-            TextSpan(text: label.toUpperCase(), style: ty.caps(color: n == 0 && k.isNotEmpty ? p0.faint : (on ? p0.ink : p0.muted))),
+            TextSpan(text: label, style: ty.head(color: n == 0 && k.isNotEmpty ? p0.faint : (on ? p0.ink : p0.muted))),
             TextSpan(text: '  ${fmtInt(n)}', style: ty.figure(size: 12.5, color: k.isEmpty ? p0.muted : (n == 0 ? p0.faint : color(k)), weight: FontWeight.w600)),
           ])),
         ),
@@ -73,9 +73,13 @@ class _ReportFilesState extends State<ReportFiles> {
           child: Row(children: [
             const SizedBox(width: 14),
             SizedBox(width: 22, child: Text(k, style: ty.mono(color: color(k), weight: FontWeight.w700))),
-            Flexible(child: Text(p.posix.basename(path), style: ty.mono(), overflow: TextOverflow.ellipsis)),
-            if (widget.own.contains(path)) Padding(padding: const EdgeInsets.only(left: 10), child: Tag(tr('this target\'s own'), icon: Icons.tune, color: p0.accent)),
-            const Spacer(),
+            Expanded(
+              child: Row(children: [
+                Flexible(child: Text(p.posix.basename(path), style: ty.mono(), overflow: TextOverflow.ellipsis)),
+                if (widget.own.contains(path)) Padding(padding: const EdgeInsets.only(left: 10), child: Tag(tr('this target\'s own'), icon: Icons.tune, color: p0.accent)),
+              ]),
+            ),
+            const SizedBox(width: 12),
             Text(k == 'M' ? tr('compare') : tr('view'), style: ty.small.copyWith(color: p0.faint)),
             Icon(Icons.chevron_right, size: 16, color: p0.faint),
           ]),

@@ -16,16 +16,11 @@ import 'package:deploiement/results.dart';
 import 'package:deploiement/theme.dart';
 import 'package:deploiement/widgets.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-final src = Directory(p.join(Directory.systemTemp.path, 'php-deploy-parts'));
-const targetDir = r'C:\xampp8\htdocs\PARTS_DEMO';
-final remote = Directory(p.join(Directory.systemTemp.path, 'deploiement-parts-remote.git')); // plays GitHub
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
+final src = Directory(p.join(Directory.systemTemp.path, 'php-deploy-parts'));
+final targetDir = '$htdocs\\PARTS_DEMO';
+final remote = Directory(p.join(Directory.systemTemp.path, 'deploiement-parts-remote.git')); // plays GitHub
 
 void write(String rel, String content) => File(p.join(src.path, rel))
   ..parent.createSync(recursive: true)

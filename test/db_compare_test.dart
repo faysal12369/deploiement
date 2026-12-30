@@ -16,14 +16,9 @@ import 'package:deploiement/report_html.dart';
 import 'package:deploiement/results.dart';
 import 'package:deploiement/theme.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-const targetDir = r'C:\xampp8\htdocs\DB_COMPARE';
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', '--default-character-set=utf8mb4', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
+final targetDir = '$htdocs\\DB_COMPARE';
 
 /// The same application on both sides, with different data and a slightly different structure.
 const schema = '''

@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 
 import 'diff.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'models.dart';
 import 'operations.dart';
 import 'results.dart';
@@ -28,9 +29,7 @@ String reportHeadline(Report r) {
 
 String reportHtml(Report r, Project pr, Target t, Map<String, FileDiff> diffs, {String? note}) {
   const h = HtmlEscape();
-  String two(int n) => n.toString().padLeft(2, '0');
-  final d = r.time;
-  final when = '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}';
+  final when = dateTime(r.time);
   final b = StringBuffer();
   void section(String title, String meta) => b.write('<h2>${h.convert(title)}<span>${h.convert(meta)}</span></h2>');
 
@@ -162,7 +161,7 @@ $_css</style></head><body><main>
       b.write('<div class="row"><span class="mono">${h.convert(name)}</span><span class="num">${fmtInt(rows)}</span></div>');
     }
   }
-  b.write('<p class="note">${h.convert(tr('Before deploying, the target database and files are backed up on the target. "Restore a backup…" puts them back.'))}</p>');
+  b.write('<p class="note">${h.convert(tr('Before deploying, the target database and files are backed up on the target. The Backups tab puts them back.'))}</p>');
   b.write('<footer>${h.convert(tr('Made by Déploiement on {pc}, {date}.', {'pc': Platform.localHostname, 'date': when}))}</footer></main></body></html>');
   return b.toString();
 }
@@ -196,9 +195,7 @@ footer{margin-top:40px;color:var(--faint);font-size:12px}
 /// The comparison of the data of this PC and of a target as a web page, grouped by kind of difference.
 String dataCompareHtml(DbCompare c, Project pr, Target t) {
   const h = HtmlEscape(HtmlEscapeMode.element); // only in element content: "viewer / read" stays readable in the source
-  String two(int n) => n.toString().padLeft(2, '0');
-  final d = c.time;
-  final when = '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}';
+  final when = dateTime(c.time);
   final b = StringBuffer();
   b.write('''<!doctype html>
 <html lang="${language.value}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

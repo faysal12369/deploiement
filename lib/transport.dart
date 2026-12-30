@@ -16,7 +16,7 @@ abstract class Sender {
   Future<void> send(File local, String rel, Progress progress);
 
   /// A package or a database copy for the agent: sent as "`name`.part" into its private folder, checked, renamed.
-  Future<void> deliver(AgentClient agent, File local, String name, Progress progress) async {
+  Future<void> deliver(AgentClient agent, File local, String name, Progress progress, {void Function(int done, int total)? onBytes}) async {
     await send(local, '${agent.target.privateDir.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '')}/packages/$name.part', progress);
     await agent.uploadDone(local, name);
   }
@@ -204,5 +204,6 @@ class AgentSender extends Sender {
       throw AgentError(tr('With "Agent only", the app cannot place files by itself: save the agent to a file and copy it by hand into the project folder of the target.'));
 
   @override
-  Future<void> deliver(AgentClient agent, File local, String name, Progress progress) => agent.upload(local, name, progress);
+  Future<void> deliver(AgentClient agent, File local, String name, Progress progress, {void Function(int done, int total)? onBytes}) =>
+      agent.upload(local, name, progress, onBytes: onBytes);
 }

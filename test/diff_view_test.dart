@@ -2,7 +2,6 @@
 // with its changed part marked, inserted lines facing a hatched side, unchanged lines opened with a click.
 // Images in test/captures/diff_*.png.   Run: flutter test test/diff_view_test.dart --update-goldens
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,20 +10,7 @@ import 'package:deploiement/diff_view.dart';
 import 'package:deploiement/i18n.dart';
 import 'package:deploiement/theme.dart';
 
-Future<void> fonts() async {
-  Future<void> load(String family, List<String> files) async {
-    final l = FontLoader(family);
-    for (final f in files.where((f) => File(f).existsSync())) {
-      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
-    }
-    await l.load();
-  }
-
-  await load('Segoe UI', [r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeuib.ttf']);
-  await load('Cascadia Mono', File(r'C:\Windows\Fonts\CascadiaMono.ttf').existsSync() ? [r'C:\Windows\Fonts\CascadiaMono.ttf'] : [r'C:\Windows\Fonts\consola.ttf']);
-  await load('Bahnschrift', [r'C:\Windows\Fonts\bahnschrift.ttf']);
-  await load('MaterialIcons', [r'D:\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf']);
-}
+import 'support.dart';
 
 final redirects = [for (var i = 1; i <= 30; i++) '    RewriteRule ^old-page-$i\$ new-page-$i [R=301,L]'];
 final before = [

@@ -13,6 +13,7 @@ import 'package:path/path.dart' as p;
 
 import 'agent_client.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'local.dart';
 import 'models.dart';
 
@@ -21,12 +22,6 @@ class PackageBuilder {
   final AppSettings settings;
   final Project project;
   final Target target;
-
-  static String stamp() {
-    final d = DateTime.now();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${d.year}${two(d.month)}${two(d.day)}-${two(d.hour)}${two(d.minute)}${two(d.second)}';
-  }
 
   static int naturalOrder(String a, String b) {
     final re = RegExp(r'(\d+)|(\D+)');
@@ -106,7 +101,7 @@ class PackageBuilder {
   /// migrations are always carried, the agent runs them from the package.
   Future<File> build(Progress progress, {ProjectScan? scan, Set<String>? only}) async {
     final sc = scan ?? await this.scan(progress);
-    final id = '${stamp()}-${randomHex(3)}'; // unique even for two builds in the same second
+    final id = '${stamp(DateTime.now(), seconds: true)}-${randomHex(3)}'; // unique even for two builds in the same second
     final zipPath = p.join(Store.work.path, 'release-$id.zip');
     final zip = ZipFileEncoder()..create(zipPath);
     var sent = 0;
@@ -137,13 +132,12 @@ class PackageBuilder {
       }
     }
     final d = DateTime.now();
-    String two(int x) => x.toString().padLeft(2, '0');
     zip.addArchiveFile(ArchiveFile.string(
         '__deploy/manifest.json',
         jsonEncode({
           'format': 2,
           'project': project.name,
-          'label': '${project.name} ${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}',
+          'label': '${project.name} ${dateTime(d)}',
           'date': d.toIso8601String().substring(0, 19).replaceFirst('T', ' '),
           'source': Platform.localHostname,
           'files': sc.files,

@@ -11,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'app_state.dart';
 import 'dialogs.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'models.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -84,9 +85,7 @@ File nextMigration(Project pr, String name) {
 File saveMigration(Project pr, String name, String sql) {
   final f = nextMigration(pr, name);
   f.parent.createSync(recursive: true);
-  String two(int n) => n.toString().padLeft(2, '0');
-  final d = DateTime.now();
-  final head = '-- ${name.trim().isEmpty ? 'Change' : name.trim()}\n-- Written with Déploiement on ${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}\n\n';
+  final head = '-- ${name.trim().isEmpty ? 'Change' : name.trim()}\n-- Written with Déploiement on ${dateTime(DateTime.now())}\n\n';
   f.writeAsStringSync('$head${sql.trim()}${sql.trim().endsWith(';') ? '' : ';'}\n');
   if (pr.migrationsFolder.trim().isEmpty) pr.migrationsFolder = migrationsFolderOf(pr);
   return f;
@@ -139,7 +138,7 @@ class _SqlDialogState extends State<SqlDialog> {
         !await confirm(
           context,
           t == null ? tr('Run this on the local database?') : tr('Run this on "{name}"?', {'name': t!.name}),
-          '${tr('It deletes something:')}\n${dangers.map((d) => '• $d').join('\n')}\n\n${t == null ? tr('There is no backup of the local database.') : tr('The database of the target is backed up first: "Restore a backup…" puts it back.')}',
+          '${tr('It deletes something:')}\n${dangers.map((d) => '• $d').join('\n')}\n\n${t == null ? tr('There is no backup of the local database.') : tr('The database of the target is backed up first: the Backups tab puts it back.')}',
           button: tr('Run'),
           danger: true,
         )) {

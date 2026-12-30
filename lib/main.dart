@@ -7,11 +7,14 @@ import 'package:marionette_flutter/marionette_flutter.dart';
 import 'alerts_view.dart';
 import 'app_mark.dart';
 import 'app_state.dart';
+import 'backups_view.dart';
 import 'dialogs.dart';
+import 'files_view.dart';
 import 'i18n.dart';
 import 'models.dart';
 import 'pickers.dart';
 import 'project_view.dart';
+import 'restore_view.dart';
 import 'target_view.dart';
 import 'theme.dart';
 import 'watch.dart';
@@ -105,13 +108,22 @@ class Shell extends StatelessWidget {
   Widget _page() {
     final r = app.route;
     if (r == 'settings') return SettingsPage(app);
+    if (r == 'backups') return AllBackupsPage(app);
     if (r.startsWith('p:')) {
       final pr = app.project;
       if (pr != null) return ProjectPage(app, pr, key: ValueKey('p-${pr.id}'));
     }
     if (r.startsWith('t:')) {
       final t = app.target, pr = app.project;
-      if (t != null && pr != null) return TargetPage(app, pr, t, settings: r.endsWith(':settings'), key: ValueKey(r));
+      if (t != null && pr != null) {
+        return switch (app.section) {
+          'settings' => TargetSettings(app, pr, t),
+          'backups' => TargetBackups(app, pr, t),
+          'restore' => RestorePage(app, pr, t),
+          'files' => FilesPage(app, pr, t),
+          _ => TargetPage(app, pr, t),
+        };
+      }
     }
     return HomePage(app);
   }
@@ -135,29 +147,31 @@ class SidePanel extends StatelessWidget {
   const SidePanel(this.app, {super.key});
   final AppState app;
 
-  void _go(BuildContext context, String r) {
-    if (app.busy) return;
+  static void _closeDrawer(BuildContext context) {
     final s = Scaffold.maybeOf(context);
     if (s != null && s.isDrawerOpen) s.closeDrawer();
+  }
+
+  void _go(BuildContext context, String r) {
+    if (app.busy) return;
+    _closeDrawer(context);
     app.go(r);
   }
 
   void _newProject(BuildContext context) {
-    final s = Scaffold.maybeOf(context);
-    if (s != null && s.isDrawerOpen) s.closeDrawer();
+    _closeDrawer(context);
     newProject(app);
   }
 
   void _import(BuildContext context) {
-    final s = Scaffold.maybeOf(context);
-    if (s != null && s.isDrawerOpen) s.closeDrawer();
+    _closeDrawer(context);
     importProject(app);
   }
 
   @override
   Widget build(BuildContext context) {
     final ty = Ty.of(context);
-    final current = app.route.endsWith(':settings') ? app.route.substring(0, app.route.length - 9) : app.route;
+    final current = app.route.split(':').take(2).join(':');
     Widget item(String route, Widget child, {double indent = 0, List<Widget> menu = const []}) =>
         _NavItem(route: route, on: current == route, indent: indent, onTap: () => _go(context, route), menu: menu, child: child);
 
@@ -170,8 +184,7 @@ class SidePanel extends StatelessWidget {
           onPressed: app.busy
               ? null
               : () {
-                  final s = Scaffold.maybeOf(context);
-                  if (s != null && s.isDrawerOpen) s.closeDrawer();
+                  _closeDrawer(context);
                   f(app.navigatorKey.currentContext ?? context); // the drawer and this panel may close meanwhile
                 },
           child: Text(label),
@@ -206,7 +219,12 @@ class SidePanel extends StatelessWidget {
               const SizedBox(width: 10),
               Text(tr('Overview'), style: const TextStyle(fontSize: 13.5)),
             ])),
-            if (app.projects.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 20, 12, 6), child: Text(tr('Projects').toUpperCase(), style: ty.caps(color: ty.p.sideMuted))),
+            item('backups', Row(children: [
+              const Icon(Icons.inventory_2_outlined, size: 17),
+              const SizedBox(width: 10),
+              Text(tr('Backups'), style: const TextStyle(fontSize: 13.5)),
+            ])),
+            if (app.projects.isNotEmpty) Padding(padding: const EdgeInsets.fromLTRB(20, 20, 12, 6), child: Text(tr('Projects'), style: ty.head(color: ty.p.sideMuted))),
             for (final pr in app.projects) ...[
               item(
                 'p:${pr.id}',
@@ -240,6 +258,14 @@ class SidePanel extends StatelessWidget {
                   indent: 14,
                   menu: [
                     open('t:${t.id}'),
+                    MenuItemButton(
+                        leadingIcon: const Icon(Icons.inventory_2_outlined, size: 17),
+                        onPressed: app.busy ? null : () => _go(context, 't:${t.id}:backups'),
+                        child: Text(tr('Backups'))),
+                    MenuItemButton(
+                        leadingIcon: const Icon(Icons.folder_outlined, size: 17),
+                        onPressed: app.busy ? null : () => _go(context, 't:${t.id}:files'),
+                        child: Text(tr('Files'))),
                     MenuItemButton(
                         leadingIcon: const Icon(Icons.tune, size: 17),
                         onPressed: app.busy ? null : () => _go(context, 't:${t.id}:settings'),
@@ -396,6 +422,14 @@ class HomePage extends StatelessWidget {
                   style: ty.body.copyWith(color: ty.p.muted)),
             ),
           ),
+          if (Store.former != null)
+            Notice(
+              color: ty.p.accent,
+              icon: Icons.folder_copy_outlined,
+              title: tr('Settings of another installation were found on this PC'),
+              text: tr('{folder}. They can hold real servers. Used only if you ask; they are copied, the other installation keeps its own.', {'folder': Store.former!.path}),
+              action: OutlinedButton(key: const ValueKey('take-over'), onPressed: app.takeOverFormer, child: Text(tr('Use a copy of them'))),
+            ),
           Section(
             tr('How it works'),
             child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -490,10 +524,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final app = widget.app;
     final ty = Ty.of(context);
     return PageFrame(
-      kicker: 'Déploiement',
       title: tr('Settings'),
       children: [
-        const SizedBox(height: 12),
         FormBlock(
           title: tr('Language'),
           child: SizedBox(
@@ -526,6 +558,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ]),
           ]),
         ),
+        BackupFolderBlock(app),
         AlertsBlock(app),
         FormBlock(
           title: tr('Settings and keys'),

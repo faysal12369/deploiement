@@ -14,6 +14,7 @@ import 'package:path/path.dart' as p;
 import 'agent_client.dart';
 import 'app_state.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'models.dart';
 
 class Problem {
@@ -98,16 +99,11 @@ Future<void> sendAlert(AlertSettings s, String subject, String body) async {
   }
 }
 
-String _when(DateTime d) {
-  String two(int n) => n.toString().padLeft(2, '0');
-  return '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}';
-}
-
 /// The email for problems that just appeared on [t]: (subject, text).
 (String, String) problemMail(Project pr, Target t, List<Problem> fresh, int minutes, {DateTime? at}) => (
       tr('[Déploiement] Problem on "{name}": {what}', {'name': t.name, 'what': fresh.map((x) => Problem.label(x.code)).join(', ')}),
       [
-        tr('Déploiement found a problem on "{name}" (project {project}) at {time}:', {'name': t.name, 'project': pr.name, 'time': _when(at ?? DateTime.now())}),
+        tr('Déploiement found a problem on "{name}" (project {project}) at {time}:', {'name': t.name, 'project': pr.name, 'time': dateTime(at ?? DateTime.now())}),
         '',
         for (final x in fresh) '  • ${x.text}',
         '',
@@ -123,7 +119,7 @@ String _when(DateTime d) {
       tr('[Déploiement] Back to normal on "{name}"', {'name': t.name}),
       [
         tr('The problem found on "{name}" (project {project}) is over at {time}: {list}.',
-            {'name': t.name, 'project': pr.name, 'time': _when(at ?? DateTime.now()), 'list': over.map(Problem.label).join(', ')}),
+            {'name': t.name, 'project': pr.name, 'time': dateTime(at ?? DateTime.now()), 'list': over.map(Problem.label).join(', ')}),
         '',
         '${tr('Address')}: ${t.baseUrl}',
       ].join('\n'),
@@ -219,7 +215,7 @@ class Watcher {
 class Startup {
   static String? folderOverride; // tests
   static String get folder => folderOverride ?? p.join(Platform.environment['APPDATA'] ?? '', r'Microsoft\Windows\Start Menu\Programs\Startup');
-  static File get link => File(p.join(folder, 'Deploiement.lnk'));
+  static File get link => File(p.join(folder, '${Store.appFolder}.lnk'));
 
   static bool get canInstall {
     final exe = File(Platform.resolvedExecutable);

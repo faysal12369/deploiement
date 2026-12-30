@@ -1,5 +1,4 @@
-// Building blocks of the cards dashboard: page header card, section cards, stat tiles, badges, ledger rows, facts,
-// form cards, fields, grids.
+// Building blocks of the pages: header and tabs, panels, figures, labels, rows, facts, forms, fields, grids.
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
@@ -10,9 +9,9 @@ import 'theme.dart';
 /// Width breakpoints of the content area.
 bool isNarrow(BoxConstraints c) => c.maxWidth < 640;
 
-/// A white card with a soft border.
+/// A plain white panel with a hairline around it.
 class AppCard extends StatelessWidget {
-  const AppCard({super.key, required this.child, this.padding = const EdgeInsets.all(18), this.margin = const EdgeInsets.only(top: 16), this.color});
+  const AppCard({super.key, required this.child, this.padding = const EdgeInsets.all(20), this.margin = const EdgeInsets.only(top: 16), this.color});
   final Widget child;
   final EdgeInsets padding, margin;
   final Color? color;
@@ -22,27 +21,27 @@ class AppCard extends StatelessWidget {
     return Container(
       margin: margin,
       padding: padding,
-      decoration: BoxDecoration(
-        color: color ?? p.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: p.rule),
-        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: Theme.of(context).brightness == Brightness.light ? .03 : 0), blurRadius: 3, offset: const Offset(0, 1))],
-      ),
+      decoration: BoxDecoration(color: color ?? p.surface, borderRadius: BorderRadius.circular(8), border: Border.all(color: p.rule)),
       child: child,
     );
   }
 }
 
-/// A page: its header in a card (small capitals, title, subtitle, actions on the right — under the title on narrow
-/// windows), then the content, scrolled, never wider than a comfortable reading width.
+/// A page: where it is, its title, what is known about it, its actions on the right (under the title on narrow
+/// windows), its tabs; then the content, scrolled, never wider than a comfortable width. [fill]: content that takes
+/// the whole height and scrolls by itself (the files of a target).
 class PageFrame extends StatelessWidget {
-  const PageFrame({super.key, this.kicker, required this.title, this.subtitle, this.actions = const [], this.top, this.onBack, required this.children});
-  final String? kicker;
+  const PageFrame(
+      {super.key, this.kicker, this.onKicker, required this.title, this.subtitle, this.actions = const [], this.top, this.onBack, this.controller, this.tabs, this.fill, this.children = const []});
+  final String? kicker; // what the page belongs to
+  final VoidCallback? onKicker;
   final String title;
   final Widget? subtitle;
   final List<Widget> actions;
   final Widget? top; // a thin progress line over the page
   final VoidCallback? onBack;
+  final ScrollController? controller; // to bring the page back to its top (the result of a deployment is shown there)
+  final Widget? tabs, fill;
   final List<Widget> children;
 
   @override
@@ -50,78 +49,141 @@ class PageFrame extends StatelessWidget {
     final ty = Ty.of(context);
     return LayoutBuilder(builder: (context, c) {
       final narrow = c.maxWidth < 880;
-      final pad = c.maxWidth < 640 ? 14.0 : 32.0;
+      final pad = c.maxWidth < 640 ? 16.0 : 32.0;
+      final crumb = kicker == null && onBack == null
+          ? null
+          : InkWell(
+              borderRadius: BorderRadius.circular(4),
+              onTap: onBack ?? onKicker,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (onBack != null) Padding(padding: const EdgeInsets.only(right: 4), child: Icon(Icons.arrow_back, size: 16, color: ty.p.muted)),
+                Flexible(child: Text(kicker ?? tr('Back'), style: ty.small, overflow: TextOverflow.ellipsis)),
+              ]),
+            );
       final heading = Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        if (kicker != null || onBack != null)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 4),
-            child: Row(children: [
-              if (onBack != null)
-                InkWell(
-                  borderRadius: BorderRadius.circular(6),
-                  onTap: onBack,
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      Icon(Icons.arrow_back, size: 15, color: ty.p.muted),
-                      const SizedBox(width: 4),
-                      if (kicker == null) Text(tr('Back').toUpperCase(), style: ty.caps()),
-                    ]),
-                  ),
-                ),
-              if (kicker != null) Flexible(child: Text(kicker!.toUpperCase(), style: ty.caps(), overflow: TextOverflow.ellipsis)),
-            ]),
-          ),
+        if (crumb != null) Padding(padding: const EdgeInsets.only(bottom: 4), child: crumb),
         Text(title, style: ty.display),
         if (subtitle != null) Padding(padding: const EdgeInsets.only(top: 8), child: subtitle),
       ]);
       final bar = Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: actions);
+      final head = Padding(
+        padding: EdgeInsets.fromLTRB(pad, narrow ? 16 : 24, pad, tabs == null ? 8 : 0),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (narrow || actions.isEmpty) ...[
+            heading,
+            if (actions.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 16), child: bar),
+          ] else
+            Row(crossAxisAlignment: CrossAxisAlignment.end, children: [Expanded(child: heading), const SizedBox(width: 24), bar]),
+          if (tabs != null) Padding(padding: const EdgeInsets.only(top: 16), child: tabs),
+        ]),
+      );
+      Widget wide(Widget child) => Align(alignment: Alignment.topLeft, child: ConstrainedBox(constraints: BoxConstraints(maxWidth: 1200 + 2 * pad), child: child));
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         SizedBox(height: 2, child: top),
-        Expanded(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(pad, narrow ? 12 : 22, pad, 48),
-            child: Align(
-              alignment: Alignment.topLeft,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 1120),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                  Appear(
-                   child: AppCard(
-                    margin: EdgeInsets.zero,
-                    padding: const EdgeInsets.fromLTRB(22, 18, 18, 18),
-                    child: narrow || actions.isEmpty
-                        ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                            heading,
-                            if (actions.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 14), child: bar),
-                          ])
-                        : Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-                            Expanded(child: heading),
-                            const SizedBox(width: 24),
-                            bar,
-                          ]),
-                  )),
-                  for (final (i, c) in children.indexed) Appear(index: i + 1, child: c),
-                ]),
-              ),
+        if (fill != null) ...[
+          head,
+          Expanded(child: Padding(padding: EdgeInsets.fromLTRB(pad, 16, pad, 16), child: fill)),
+        ] else
+          Expanded(
+            child: SingleChildScrollView(
+              controller: controller,
+              padding: const EdgeInsets.only(bottom: 48),
+              child: wide(Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                head,
+                Padding(padding: EdgeInsets.symmetric(horizontal: pad), child: Appear(child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children))),
+              ])),
             ),
           ),
-        ),
       ]);
     });
   }
 }
 
-/// A card of a page: an icon and a title, some facts next to them, actions on the right, a line, the content.
+/// The parts of a page: the one shown is underlined.
+class PageTabs extends StatelessWidget {
+  const PageTabs(this.tabs, {super.key, required this.current, required this.onTap});
+  final List<(String, String)> tabs; // id, text
+  final String current;
+  final void Function(String id)? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    return Container(
+      decoration: BoxDecoration(border: Border(bottom: BorderSide(color: ty.p.rule))),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(children: [
+          for (final (id, text) in tabs)
+            Padding(
+              padding: const EdgeInsets.only(right: 24),
+              child: InkWell(
+                key: ValueKey('tab-$id'),
+                onTap: onTap == null || id == current ? null : () => onTap!(id),
+                child: Container(
+                  height: 40,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(border: Border(bottom: BorderSide(color: id == current ? ty.p.accent : Colors.transparent, width: 2))),
+                  child: Text(text, style: ty.button.copyWith(color: id == current ? ty.p.ink : ty.p.muted)),
+                ),
+              ),
+            ),
+        ]),
+      ),
+    );
+  }
+}
+
+/// From where to where something goes: "staging → This PC". Shown wherever data moves.
+class RouteLine extends StatelessWidget {
+  const RouteLine(this.from, this.to, {super.key, this.color});
+  final String from, to;
+  final Color? color;
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    final c = color ?? ty.p.accent;
+    Widget end(String t) => Flexible(child: Text(t, style: ty.strong, overflow: TextOverflow.ellipsis));
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      end(from),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          Container(width: 6, height: 6, decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: c, width: 1.5))),
+          Container(width: 28, height: 1.5, color: c),
+          Icon(Icons.arrow_forward_ios, size: 10, color: c),
+        ]),
+      ),
+      end(to),
+    ]);
+  }
+}
+
+/// Short facts on one line, separated by points.
+class MetaLine extends StatelessWidget {
+  const MetaLine(this.items, {super.key});
+  final List<Widget> items;
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    return DefaultTextStyle.merge(
+      style: ty.small.copyWith(fontSize: 13),
+      child: Wrap(runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center, children: [
+        for (final (i, w) in items.indexed) ...[if (i > 0) Text('  ·  ', style: TextStyle(color: ty.p.faint)), w],
+      ]),
+    );
+  }
+}
+
+/// A panel of a page: a title, some facts next to it, actions on the right, a line, the content.
 class Section extends StatelessWidget {
-  const Section(this.title, {super.key, this.meta, this.trailing, required this.child, this.gap = 16, this.icon, this.flush = false});
+  const Section(this.title, {super.key, this.meta, this.trailing, this.child, this.gap = 16, this.flush = false});
   final String title;
   final String? meta;
   final Widget? trailing;
-  final Widget child;
+  final Widget? child; // null: closed, only its title
   final double gap;
-  final IconData? icon;
-  final bool flush; // the content touches the card's sides (grids)
+  final bool flush; // the content touches the panel's sides (grids)
 
   @override
   Widget build(BuildContext context) {
@@ -130,65 +192,96 @@ class Section extends StatelessWidget {
       margin: EdgeInsets.only(top: gap),
       padding: EdgeInsets.zero,
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(18, 14, 12, 12),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-            if (icon != null) ...[
-              Container(
-                width: 28,
-                height: 28,
-                decoration: BoxDecoration(color: ty.p.sunken, borderRadius: BorderRadius.circular(8), border: Border.all(color: ty.p.rule)),
-                child: Icon(icon, size: 16, color: ty.p.muted),
-              ),
-              const SizedBox(width: 10),
-            ],
+        Container(
+          constraints: const BoxConstraints(minHeight: 48),
+          padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
+          child: Row(children: [
             Text(title, style: ty.cardTitle),
             const SizedBox(width: 12),
             Expanded(child: meta == null ? const SizedBox() : Text(meta!, style: ty.small, maxLines: 2, overflow: TextOverflow.ellipsis)),
             if (trailing != null) ...[const SizedBox(width: 8), trailing!],
           ]),
         ),
-        Container(height: 1, color: ty.p.rule),
-        Padding(padding: flush ? const EdgeInsets.only(bottom: 4) : const EdgeInsets.fromLTRB(18, 2, 18, 14), child: child),
+        if (child != null) ...[
+          Container(height: 1, color: ty.p.rule),
+          Padding(padding: flush ? EdgeInsets.zero : const EdgeInsets.fromLTRB(20, 4, 20, 16), child: child),
+        ],
       ]),
     );
   }
 }
 
-/// A figure of the dashboard: label, big number, what it is made of.
+/// A figure: its label, the number, what it is made of.
 class StatTile extends StatelessWidget {
-  const StatTile({super.key, required this.icon, required this.label, required this.value, this.caption, this.color, this.onTap});
-  final IconData icon;
+  const StatTile({super.key, required this.label, required this.value, this.caption, this.color, this.onTap});
   final String label, value;
   final String? caption;
-  final Color? color; // the figure's colour when it means something
+  final Color? color; // only when the figure says something is wrong or right
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final ty = Ty.of(context);
-    final c = color ?? ty.p.ink;
     return Material(
       color: ty.p.surface,
-      borderRadius: BorderRadius.circular(12),
+      borderRadius: BorderRadius.circular(8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(8),
         onTap: onTap,
         child: Container(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-          decoration: BoxDecoration(borderRadius: BorderRadius.circular(12), border: Border.all(color: ty.p.rule)),
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), border: Border.all(color: ty.p.rule)),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              Icon(icon, size: 15, color: ty.p.faint),
-              const SizedBox(width: 6),
-              Expanded(child: Text(label.toUpperCase(), style: ty.caps(), overflow: TextOverflow.ellipsis)),
-            ]),
-            const SizedBox(height: 10),
-            CountUp(value, style: ty.bigFigure(color: c)),
+            Text(label, style: ty.head(), overflow: TextOverflow.ellipsis),
+            const SizedBox(height: 8),
+            Text(value, style: ty.bigFigure(color: color)),
             if (caption != null) Padding(padding: const EdgeInsets.only(top: 4), child: Text(caption!, style: ty.small, maxLines: 2, overflow: TextOverflow.ellipsis)),
           ]),
         ),
       ),
+    );
+  }
+}
+
+/// How something went, in a table: a dot and a word.
+class StateText extends StatelessWidget {
+  const StateText(this.text, this.color, {super.key});
+  final String text;
+  final Color color;
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    return Row(mainAxisSize: MainAxisSize.min, children: [
+      Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+      const SizedBox(width: 8),
+      Flexible(child: Text(text, style: ty.small.copyWith(color: ty.p.ink), overflow: TextOverflow.ellipsis)),
+    ]);
+  }
+}
+
+/// Nothing to show yet: what it is, what to do.
+class EmptyState extends StatelessWidget {
+  const EmptyState({super.key, required this.icon, required this.title, this.text, this.action});
+  final IconData icon;
+  final String title;
+  final String? text;
+  final Widget? action;
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 40, horizontal: 20),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, size: 28, color: ty.p.faint),
+        const SizedBox(height: 12),
+        Text(title, style: ty.strong, textAlign: TextAlign.center),
+        if (text != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 460), child: Text(text!, style: ty.small, textAlign: TextAlign.center)),
+          ),
+        if (action != null) Padding(padding: const EdgeInsets.only(top: 16), child: action),
+      ]),
     );
   }
 }
@@ -220,10 +313,10 @@ class Tag extends StatelessWidget {
     final ty = Ty.of(context);
     final c = color ?? ty.p.muted;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
         color: color == null ? ty.p.sunken : c.withValues(alpha: .10),
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(4),
         border: Border.all(color: color == null ? ty.p.rule : c.withValues(alpha: .25)),
       ),
       child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -272,7 +365,7 @@ class Fact extends StatelessWidget {
     ]);
     return LedgerRow(
       child: LayoutBuilder(builder: (context, c) {
-        final l = Text(label.toUpperCase(), style: ty.caps());
+        final l = Text(label, style: ty.head());
         if (isNarrow(c)) return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [l, const SizedBox(height: 4), v]);
         return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           SizedBox(width: 170, child: Padding(padding: const EdgeInsets.only(top: 3), child: l)),
@@ -466,7 +559,7 @@ class StatusMark extends StatelessWidget {
     final ty = Ty.of(context);
     final c = health == null ? ty.p.faint : (health! ? ty.p.added : ty.p.removed);
     if (withText) {
-      return Tag(health == null ? tr('Not tested') : (health! ? tr('Online') : tr('Error')), color: health == null ? null : c, dot: true);
+      return StateText(health == null ? tr('Not tested') : (health! ? tr('Online') : tr('Error')), c);
     }
     return Container(
       width: size,
@@ -492,7 +585,7 @@ class Notice extends StatelessWidget {
     final ty = Ty.of(context);
     return Container(
       margin: const EdgeInsets.only(top: 16),
-      decoration: BoxDecoration(color: color.withValues(alpha: .07), borderRadius: BorderRadius.circular(12), border: Border.all(color: color.withValues(alpha: .30))),
+      decoration: BoxDecoration(color: color.withValues(alpha: .07), borderRadius: BorderRadius.circular(8), border: Border.all(color: color.withValues(alpha: .30))),
       padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Padding(padding: const EdgeInsets.only(top: 1, right: 12), child: Icon(icon ?? Icons.info_outline, size: 19, color: color)),
@@ -550,7 +643,7 @@ class DangerButton extends StatelessWidget {
   }
 }
 
-/// A small button in capitals, for the head of a section: COPY, CLEAR, SHOW…
+/// A small button for the head of a section: Copy, Clear, Show…
 class SmallButton extends StatelessWidget {
   const SmallButton(this.label, {super.key, required this.onPressed});
   final String label;
@@ -559,9 +652,9 @@ class SmallButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final ty = Ty.of(context);
     return TextButton(
-      style: TextButton.styleFrom(minimumSize: const Size(0, 26), padding: const EdgeInsets.symmetric(horizontal: 8), foregroundColor: ty.p.ink, textStyle: ty.caps()),
+      style: TextButton.styleFrom(minimumSize: const Size(0, 26), padding: const EdgeInsets.symmetric(horizontal: 8), foregroundColor: ty.p.accent, textStyle: ty.head()),
       onPressed: onPressed,
-      child: Text(label.toUpperCase()),
+      child: Text(label),
     );
   }
 }
@@ -731,6 +824,7 @@ class TablePick extends StatelessWidget {
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         textStyle: ty.small.copyWith(fontWeight: FontWeight.w600),
         padding: const EdgeInsets.symmetric(horizontal: 10),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
         selectedBackgroundColor: ty.p.accent,
         selectedForegroundColor: ty.p.onAccent,
       ),

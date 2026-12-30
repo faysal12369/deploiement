@@ -27,6 +27,14 @@ Future<String?> pickFile({String filter = 'All files (*.*)|*.*'}) => _run(
     '\$d = New-Object System.Windows.Forms.OpenFileDialog; \$d.Filter = ${_q(filter)}; '
     'if (\$d.ShowDialog() -eq "OK") { \$d.FileName }');
 
+/// Several files; none when cancelled.
+Future<List<String>> pickFiles({String? title}) async {
+  final r = await _run('\$d = New-Object System.Windows.Forms.OpenFileDialog; \$d.Multiselect = \$true; '
+      '${title != null ? '\$d.Title = ${_q(title)}; ' : ''}'
+      'if (\$d.ShowDialog() -eq "OK") { \$d.FileNames }');
+  return [for (final l in (r ?? '').split(RegExp(r'\r?\n'))) if (l.trim().isNotEmpty) l.trim()];
+}
+
 Future<String?> pickSaveFile({required String name, String filter = 'JSON (*.json)|*.json', String? title}) => _run(
     '\$d = New-Object System.Windows.Forms.SaveFileDialog; \$d.FileName = ${_q(name)}; \$d.Filter = ${_q(filter)}; '
     '${title != null ? '\$d.Title = ${_q(title)}; ' : ''}'

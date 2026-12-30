@@ -79,4 +79,27 @@ void main() {
     expect(texts.last, 'Déploiement reopened: the lines above are from before.');
     expect(b.journal.lines.first.level, Level.step);
   });
+
+  test('settings of another installation: offered, copied only when asked, the other keeps its own', () {
+    final other = Directory.systemTemp.createTempSync('deploy-other'), mine = Directory.systemTemp.createTempSync('deploy-mine');
+    addTearDown(() {
+      Store.testFolder = Store.former = null;
+      other.deleteSync(recursive: true);
+      mine.deleteSync(recursive: true);
+    });
+    Store.testFolder = other.path;
+    Store.save(AppSettings(), [Project(id: 'o', name: 'others', folder: r'C:\site')]);
+    Store.testFolder = mine.path;
+    Store.former = other;
+    final app = AppState();
+    expect(app.projects, isEmpty);
+    app.takeOverFormer();
+    expect(app.projects.single.name, 'others');
+    expect(Store.former, isNull);
+    app.projects.single.name = 'mine now';
+    app.save();
+    Store.testFolder = other.path;
+    expect(Store.load().$2.single.name, 'others');
+    app.dispose();
+  });
 }

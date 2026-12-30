@@ -14,16 +14,11 @@ import 'package:deploiement/models.dart';
 import 'package:deploiement/operations.dart';
 import 'package:deploiement/report_html.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-const targetDir = r'C:\xampp8\htdocs\AGENT_ONLY';
-const cloneDir = r'C:\xampp8\htdocs\AGENT_ONLY_CLONE';
-final src = Directory(p.join(Directory.systemTemp.path, 'php-deploy-agent-only'));
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
+final targetDir = '$htdocs\\AGENT_ONLY';
+final cloneDir = '$htdocs\\AGENT_ONLY_CLONE';
+final src = Directory(p.join(Directory.systemTemp.path, 'php-deploy-agent-only'));
 
 void write(String rel, String content) => File(p.join(src.path, rel))
   ..parent.createSync(recursive: true)

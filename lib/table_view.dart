@@ -68,7 +68,7 @@ class _TableDialogState extends State<_TableDialog> {
                 child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Expanded(
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text('${widget.t.name.toUpperCase()}  ·  ${tr('read only').toUpperCase()}', style: ty.caps()),
+                      Text('${widget.t.name}  ·  ${tr('read only')}', style: ty.head()),
                       const SizedBox(height: 4),
                       Row(children: [
                         Icon(Icons.table_chart_outlined, size: 18, color: p.muted),

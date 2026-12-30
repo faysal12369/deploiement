@@ -20,34 +20,14 @@ import 'package:deploiement/results.dart';
 import 'package:deploiement/table_view.dart';
 import 'package:deploiement/widgets.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-final src = Directory(p.join(Directory.systemTemp.path, 'php-deploy-demo-shop'));
-const targetDir = r'C:\xampp8\htdocs\DEMO_SHOP';
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
+final src = Directory(p.join(Directory.systemTemp.path, 'php-deploy-demo-shop'));
+final targetDir = '$htdocs\\DEMO_SHOP';
 
 void write(String rel, String content) {
   final f = File(p.join(src.path, rel))..parent.createSync(recursive: true);
   f.writeAsStringSync(content);
-}
-
-Future<void> fonts() async {
-  Future<void> load(String family, List<String> files) async {
-    final l = FontLoader(family);
-    for (final f in files.where((f) => File(f).existsSync())) {
-      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
-    }
-    await l.load();
-  }
-
-  await load('Segoe UI', [r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeuib.ttf']);
-  await load('Cascadia Mono', File(r'C:\Windows\Fonts\CascadiaMono.ttf').existsSync() ? [r'C:\Windows\Fonts\CascadiaMono.ttf'] : [r'C:\Windows\Fonts\consola.ttf']);
-  await load('Bahnschrift', [r'C:\Windows\Fonts\bahnschrift.ttf']);
-  await load('MaterialIcons', [r'D:\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf']);
 }
 
 void main() {
@@ -201,7 +181,7 @@ foreach ($pdo->query('SELECT p.sku, p.name, c.name AS cat FROM products p JOIN c
         Target(id: 's', name: 'staging', url: 'http://staging.example.lan/recipes', transport: Transport.folder),
       ]);
       // the guide is shared: no name of this PC, and the last action in the language of the screen
-      final shown = {...status, if (status['release'] is Map) 'release': {...(status['release'] as Map), 'source': 'DEV-PC'}};
+      final shown = {...status, 'root': 'C:/xampp8/htdocs/DEMO_SHOP', if (status['release'] is Map) 'release': {...(status['release'] as Map), 'source': 'DEV-PC'}};
       final when = RegExp(r'\d\d/\d\d/\d{4} \d\d:\d\d').firstMatch(target.lastAction)?.group(0);
       if (when != null) target.lastAction = tr('Restored {date}', {'date': when});
       final a = AppState(settings: settings, projects: [project, other], persist: false)
@@ -212,6 +192,7 @@ foreach ($pdo->query('SELECT p.sku, p.name, c.name AS cat FROM products p JOIN c
       return a;
     }
 
+    target.remotePath = r'C:\xampp8\htdocs\DEMO_SHOP'; // shown only: no operation after this
     language.value = 'en';
     await shot('1_simulation', state('t:local'), size: const Size(1440, 1000));
     await shot('2_simulation_dark', state('t:local'), size: const Size(1440, 1000), mode: ThemeMode.dark);
@@ -283,7 +264,7 @@ foreach ($pdo->query('SELECT p.sku, p.name, c.name AS cat FROM products p JOIN c
     tester.view.physicalSize = const Size(1440, 1000);
     await tester.pumpWidget(DeploiementApp(filtered, key: UniqueKey(), themeMode: ThemeMode.light));
     await tester.pumpAndSettle();
-    await tester.tap(find.textContaining(RegExp(r'^CHANGED\s+\d'), findRichText: true));
+    await tester.tap(find.textContaining(RegExp(r'^Changed\s+\d'), findRichText: true));
     await tester.pumpAndSettle();
     await expectLater(find.byType(MaterialApp), matchesGoldenFile('captures/16_files_changed_only.png'));
     language.value = 'fr';

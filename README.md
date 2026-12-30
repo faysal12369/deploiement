@@ -25,8 +25,12 @@ Now a deployment is: **Simulate** (see exactly what would change), then **Deploy
 - **Data** — for the tables you choose, rows are added or updated, never deleted. Rows are matched by a key
   (a unique index), never by their id; links to other tables are translated by the key of the row they point at.
   Big tables go step by step, and a cut connection resumes where it stopped.
-- **Safety** — a simulation first, a backup of the server's database and files before every deployment,
-  *Restore a backup…* to go back.
+- **Safety** — a simulation first, a backup of the server's database and files before every deployment, and the
+  *Backups* tab of the target to go back.
+- **Backups of a target** — its whole database (`.sql`), or its database and its files (`.zip`), exported to your PC
+  and restored on this target or another one. See below.
+- **Files of a target** — like the Windows Explorer: folders, search, sorting, multiple selection, drag and drop
+  (also from the Explorer), send, download, rename, move, a bin.
 - **Transports** — FTP, FTPES, FTPS, SFTP, a Windows folder or network share, or an agent placed by hand.
 - **More** — compare the databases of your PC and a server, run SQL on a server, clone a server to your PC,
   install a project on an empty server, send the code to a GitHub branch after a deployment, e-mail alerts when a
@@ -40,6 +44,29 @@ stored encrypted on your PC (Windows DPAPI). Everything happens on the server it
 accept outside connections. The agent updates itself when the app brings a newer one.
 
 <p align="center"><img src="docs/screenshots/09_report.png" width="860" alt="A simulation: files, migrations, rows"></p>
+
+## Backups: export and restore
+
+The backup is that of the **target** (the site: its database and its files), never of Déploiement itself.
+
+<p align="center"><img src="docs/screenshots/21_backups.png" width="860" alt="The backups of a target: the last one, the exports, the history"></p>
+
+- **Export** — the target is only read. `CIBLE_BACKUP_<date>.zip` holds `database/database.sql`,
+  `database/database_info.json`, `files/…`, `manifest.json` and `checksums.txt`; the `.sql` alone can be loaded with
+  any MySQL client. ("Cible" is French for target.)
+- **Left out**, and listed in the manifest: the agent and its private folder, `.git`, former backups, caches and logs (a
+  list you can edit), links, and the files that hold passwords (`.env`, `wp-config.php`…).
+- **Restore** — choose the backup and the target; the archive is checked on your PC and again on the server (checksums,
+  paths, SQL); the page shows the tables and files that would change; then you type the name of the target. Database
+  and files, database only, or files only. Files that differ and tables that are not in the backup are kept unless you
+  choose otherwise.
+- **Recovery point** — made on the target before anything changes. If a step fails it is put back; if the connection is
+  cut, the page of the target offers it. A finished restoration can be undone.
+
+<p align="center">
+<img src="docs/screenshots/23_restore.png" width="420" alt="What a restoration would change">
+<img src="docs/screenshots/22_files.png" width="420" alt="The files of a target">
+</p>
 
 ## Video guide
 
@@ -68,7 +95,9 @@ what touches the local database; Git for Windows for the GitHub part.
 ## Tests
 
 `flutter test --update-goldens` (the screen tests write their captures in `test/captures`; they are not kept in Git). Most tests run alone; the end-to-end ones deploy to folders served by a local XAMPP (Apache and
-MySQL started, installed in `C:\xampp8`) and remove what they created at the end.
+MySQL started, installed in `C:\xampp8`) and remove what they created at the end. To keep them away from your own sites,
+give them a web root and a MySQL of their own: `DEPLOY_TEST_HTDOCS` and `DEPLOY_TEST_MYSQL`, see
+[`test/support.dart`](test/support.dart).
 The video guide is made from the screens of `test/generic_test.dart`, see [`tool/video`](tool/video/make_videos.ps1).
 
 ## Screens
@@ -87,7 +116,9 @@ The video guide is made from the screens of `test/generic_test.dart`, see [`tool
 mutualisé, VPS, serveur du bureau) : seulement ce qui a changé, avec une sauvegarde avant chaque changement, sans SSH.
 Une simulation montre d'abord tout ce qui changerait (fichiers, migrations, structure et données des tables choisies),
 puis **Déployer** l'envoie. Pour chaque table : sa structure seule, ou aussi ses données (lignes ajoutées ou mises à
-jour, jamais supprimées, reconnues par leur clé, jamais par leur id). Vidéo : [français](docs/guide-fr.mp4).
+jour, jamais supprimées, reconnues par leur clé, jamais par leur id). L'onglet **Sauvegardes** d'une cible exporte sa
+base (`.sql`) ou sa base et ses fichiers (`.zip`) sur votre PC et les restaure, avec contrôle, aperçu, point de reprise et
+annulation ; l'onglet **Fichiers** montre ses fichiers comme l'Explorateur Windows. Vidéo : [français](docs/guide-fr.mp4).
 Pour essayer : [`example/`](example).
 
 ## License

@@ -355,7 +355,7 @@ class _Sides extends StatelessWidget {
               child: Text(sign, style: ty.mono(size: 12, weight: FontWeight.w700, color: c).copyWith(height: 1)),
             ),
             const SizedBox(width: 8),
-            Text(text.toUpperCase(), style: ty.caps()),
+            Text(text, style: ty.head()),
             if (sub != null) ...[
               const SizedBox(width: 8),
               Flexible(child: Text(sub, style: ty.small.copyWith(color: p.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),

@@ -12,9 +12,12 @@ import 'package:path/path.dart' as p;
 
 import 'theme.dart';
 
+import 'agent_client.dart';
+import 'backup_library.dart';
 import 'i18n.dart';
 import 'models.dart';
 import 'operations.dart';
+import 'restore_session.dart';
 import 'results.dart';
 import 'watch.dart';
 
@@ -48,6 +51,21 @@ class AppState extends ChangeNotifier {
   }
 
   final bool persist; // false for screenshots and tests
+
+  /// "Use them": the projects, targets and history of another installation of this PC, copied.
+  void takeOverFormer() {
+    Store.takeOverFormer();
+    final (s, p) = Store.load();
+    settings = s;
+    projects = p;
+    language.value = s.language;
+    history
+      ..clear()
+      ..addAll(History.load());
+    SavedState.load(this);
+    watcher.restart();
+    changed();
+  }
 
   /// The settings pages open now: they write what is typed and not saved yet (the app is closing).
   final flushers = <VoidCallback>{};
@@ -87,8 +105,19 @@ class AppState extends ChangeNotifier {
   String? busyTarget; // the target an operation is running on
   DateTime? busySince;
 
-  /// The page shown: "home", "settings", "p:`project id`", "t:`target id`", "t:`target id`:settings".
+  /// The page shown: "home", "backups", "settings", "p:`project id`", "t:`target id`", and the other parts of a target:
+  /// "t:`target id`:backups", ":restore", ":files", ":settings".
   String route = 'home';
+
+  /// The part of the target shown: '' (its overview), 'backups', 'restore', 'files' or 'settings'.
+  String get section => route.startsWith('t:') && route.split(':').length > 2 ? route.split(':')[2] : '';
+
+  /// The restoration being prepared, kept while other pages are looked at.
+  RestoreSession? restore;
+
+  BackupLibrary get backups => BackupLibrary(settings);
+
+  Project? projectOf(Target t) => projects.where((p) => p.targets.any((x) => x.id == t.id)).firstOrNull;
   final reports = <String, Report>{};
   final statuses = <String, Map<String, dynamic>>{};
   final health = <String, bool>{};
@@ -137,7 +166,8 @@ class AppState extends ChangeNotifier {
     if (i < 0) return () {};
     pr.targets.removeAt(i);
     final back = _forget([t.id]);
-    if (route == 't:${t.id}' || route == 't:${t.id}:settings') route = 'p:${pr.id}';
+    if (route.split(':').take(2).join(':') == 't:${t.id}') route = 'p:${pr.id}';
+    if (restore?.target.id == t.id) restore = null;
     save();
     return () {
       if (!projects.contains(pr) || pr.targets.any((x) => x.id == t.id)) return;
@@ -155,7 +185,7 @@ class AppState extends ChangeNotifier {
     projects.removeAt(i);
     final ids = [for (final t in pr.targets) t.id];
     final back = _forget(ids);
-    if (route == 'p:${pr.id}' || ids.any((id) => route == 't:$id' || route == 't:$id:settings')) route = 'home';
+    if (route == 'p:${pr.id}' || ids.any((id) => route.split(':').take(2).join(':') == 't:$id')) route = 'home';
     save();
     return () {
       if (projects.any((x) => x.id == pr.id)) return;
@@ -241,10 +271,19 @@ class AppState extends ChangeNotifier {
       ));
   }
 
-  /// Runs one operation; errors go to the log and a notification.
-  Future<T?> run<T>(Target? t, Future<T> Function(Operations o) f) async {
+  bool canStop = false; // the operation running can be stopped: it only reads the target
+  void stop() {
+    AgentClient.cancelled = true;
+    canStop = false;
+    notifyListeners();
+  }
+
+  /// Runs one operation; errors go to the log and a notification. [canStop]: a "Stop" button is offered.
+  Future<T?> run<T>(Target? t, Future<T> Function(Operations o) f, {bool canStop = false}) async {
     if (busy) return null;
     busy = true;
+    this.canStop = canStop;
+    AgentClient.cancelled = false;
     busyTarget = t?.id;
     busySince = DateTime.now();
     activityOpen = true;
@@ -256,6 +295,9 @@ class AppState extends ChangeNotifier {
       final r = await f(ops);
       save();
       return r;
+    } on Cancelled catch (e) {
+      journal.warn('$e');
+      return null;
     } catch (e) {
       journal.error('$e');
       if (t != null) errors[t.id] = '$e'.split('\n').first;
@@ -263,7 +305,7 @@ class AppState extends ChangeNotifier {
       return null;
     } finally {
       journal.idle();
-      busy = false;
+      busy = this.canStop = AgentClient.cancelled = false;
       busyTarget = null;
       notifyListeners();
     }

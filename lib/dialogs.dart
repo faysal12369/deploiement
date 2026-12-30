@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 
 import 'app_state.dart';
 import 'clone.dart';
+import 'format.dart';
 import 'git.dart';
 import 'i18n.dart';
 import 'local.dart';
@@ -448,9 +449,7 @@ Future<DeployChoice?> confirmDeploy(BuildContext context, Target t, Report r, {S
 
 /// "Send to GitHub": what changed, a message, the branch. Null: cancelled; else the message of the commit.
 Future<String?> confirmGitSend(BuildContext context, GitState s, String branch) {
-  String two(int n) => n.toString().padLeft(2, '0');
-  final d = DateTime.now();
-  final message = TextEditingController(text: tr('Update of {date}', {'date': '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}'}));
+  final message = TextEditingController(text: tr('Update of {date}', {'date': dateTime(DateTime.now())}));
   final risky = s.changes.where((c) => c.sensitive && c.code != 'D').toList();
   return showSheet<String>(
     context,
@@ -586,10 +585,10 @@ Future<bool> confirmDb(BuildContext context, Target t, DbSource src, DbSummary? 
       final p = ty.p;
       Widget cell(String s, {bool head = false, Color? color, TextAlign align = TextAlign.right, bool monospace = false, bool bold = false}) => Padding(
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-            child: Text(head ? s.toUpperCase() : s,
+            child: Text(head ? s : s,
                 textAlign: align,
                 overflow: TextOverflow.ellipsis,
-                style: head ? ty.caps() : (monospace ? ty.mono(color: color) : ty.figure(color: color, weight: bold ? FontWeight.w600 : FontWeight.w400))),
+                style: head ? ty.head() : (monospace ? ty.mono(color: color) : ty.figure(color: color, weight: bold ? FontWeight.w600 : FontWeight.w400))),
           );
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Text(tr('The target database becomes a full copy of {source}:', {'source': src.label})),
@@ -635,38 +634,6 @@ Future<bool> confirmDb(BuildContext context, Target t, DbSource src, DbSummary? 
   );
   typed.dispose();
   return ok ?? false;
-}
-
-Future<(String?, String?)?> chooseBackup(BuildContext context, Target t, List<Map<String, dynamic>> files) {
-  final dbs = files.where((f) => '${f['name']}'.startsWith('db-')).toList();
-  final codes = files.where((f) => '${f['name']}'.startsWith('files-')).toList();
-  String label(Map<String, dynamic> f) => '${f['date']}   ${((f['size'] as num) / 1048576).toStringAsFixed(1)} MB';
-  String? db = dbs.firstOrNull?['name'] as String?;
-  String? code = codes.firstOrNull?['name'] as String?;
-  return showSheet<(String?, String?)>(
-    context,
-    title: tr('Restore "{name}"', {'name': t.name}),
-    body: (ctx, set) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      if (dbs.isEmpty && codes.isEmpty) Text(tr('No backup on the target yet.')),
-      if (dbs.isNotEmpty)
-        Choice<String?>(tr('Database'),
-            value: db,
-            items: [(null, tr('Leave the database as it is'), true), for (final f in dbs) (f['name'] as String, label(f), true)],
-            onChanged: (v) => set(() => db = v)),
-      const SizedBox(height: 14),
-      if (codes.isNotEmpty)
-        Choice<String?>(tr('Files'),
-            value: code,
-            items: [(null, tr('Leave the files as they are'), true), for (final f in codes) (f['name'] as String, label(f), true)],
-            onChanged: (v) => set(() => code = v)),
-      const SizedBox(height: 14),
-      Text(tr('The chosen database fully replaces the target\'s: what was entered since is lost.'), style: Ty.of(ctx).small.copyWith(color: Palette.of(ctx).removed)),
-    ]),
-    actions: (ctx, _) => [
-      TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Cancel'))),
-      FilledButton(onPressed: db == null && code == null ? null : () => Navigator.pop(ctx, (db, code)), child: Text(tr('Restore'))),
-    ],
-  );
 }
 
 Future<List<String>?> pickTables(BuildContext context, List<String> all, Set<String> already) {

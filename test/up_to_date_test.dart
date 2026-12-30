@@ -1,10 +1,8 @@
 // "Deploy" when nothing changed on this PC (asked 17/11/2026: "if there is no update, it tells me"): the app says the
 // target already has the last version, part by part, and sends nothing.
 // Run: flutter test test/up_to_date_test.dart --update-goldens
-import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:deploiement/dialogs.dart';
 import 'package:deploiement/i18n.dart';
@@ -12,19 +10,7 @@ import 'package:deploiement/models.dart';
 import 'package:deploiement/operations.dart';
 import 'package:deploiement/theme.dart';
 
-Future<void> fonts() async {
-  Future<void> load(String family, List<String> files) async {
-    final l = FontLoader(family);
-    for (final f in files.where((f) => File(f).existsSync())) {
-      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
-    }
-    await l.load();
-  }
-
-  await load('Segoe UI', [r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeuib.ttf']);
-  await load('Bahnschrift', [r'C:\Windows\Fonts\bahnschrift.ttf']);
-  await load('MaterialIcons', [r'D:\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf']);
-}
+import 'support.dart';
 
 void main() {
   testWidgets('nothing to deploy: said plainly', (tester) async {

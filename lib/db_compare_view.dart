@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 
 import 'app_state.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'models.dart';
 import 'pickers.dart';
 import 'report_html.dart';
@@ -48,13 +49,8 @@ class _DbCompareDialogState extends State<DbCompareDialog> {
   DbCompare get c => widget.c;
   Target get t => widget.target;
 
-  String get _stamp {
-    String two(int n) => n.toString().padLeft(2, '0');
-    final d = c.time;
-    return '${d.year}${two(d.month)}${two(d.day)}-${two(d.hour)}${two(d.minute)}';
-  }
-
-  String get _safeName => t.name.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
+  String get _stamp => stamp(c.time);
+  String get _safeName => safeName(t.name);
 
   Future<void> _save() async {
     final loc = await pickSaveFile(name: 'databases-$_safeName-$_stamp.html', filter: 'HTML (*.html)|*.html');
@@ -107,7 +103,7 @@ class _DbCompareDialogState extends State<DbCompareDialog> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('${tr('This PC').toUpperCase()}  ⇄  ${t.name.toUpperCase()}  ·  ${tr('read only').toUpperCase()}', style: ty.caps(), overflow: TextOverflow.ellipsis),
+                        Text('${tr('This PC')}  ⇄  ${t.name}  ·  ${tr('read only')}', style: ty.head(), overflow: TextOverflow.ellipsis),
                         const SizedBox(height: 4),
                         Wrap(
                           spacing: 8,
@@ -193,16 +189,15 @@ class _DbCompareDialogState extends State<DbCompareDialog> {
         ),
         Text(tr('Rows are recognised by their key (a reference, a code, a unique index), never by their id, which differs between copies.'), style: ty.small),
         TileRow([
-          StatTile(icon: Icons.table_rows_outlined, label: tr('Tables'), value: fmtInt(c.tables.length), caption: tr('compared')),
+          StatTile(label: tr('Tables'), value: fmtInt(c.tables.length), caption: tr('compared')),
           StatTile(
-            icon: Icons.call_made,
             label: tr('Missing on the target'),
             value: fmtInt(c.withMissing),
             color: c.withMissing > 0 ? pa.removed : pa.added,
             caption: tr('tables with rows of this PC'),
           ),
-          StatTile(icon: Icons.call_received, label: tr('Only on the target'), value: fmtInt(c.count(DataRank.extraOnTarget)), caption: tr('tables with more rows there')),
-          StatTile(icon: Icons.check, label: tr('Identical'), value: fmtInt(c.count(DataRank.same)), color: pa.added, caption: tr('tables')),
+          StatTile(label: tr('Only on the target'), value: fmtInt(c.count(DataRank.extraOnTarget)), caption: tr('tables with more rows there')),
+          StatTile(label: tr('Identical'), value: fmtInt(c.count(DataRank.same)), color: pa.added, caption: tr('tables')),
         ]),
         if (shown.isEmpty)
           Padding(
@@ -215,17 +210,17 @@ class _DbCompareDialogState extends State<DbCompareDialog> {
             child: Row(
               children: [
                 const SizedBox(width: 23),
-                Expanded(flex: 4, child: Text(tr('Table').toUpperCase(), style: ty.caps())),
+                Expanded(flex: 4, child: Text(tr('Table'), style: ty.head())),
                 SizedBox(
                   width: 84,
-                  child: Text(tr('This PC').toUpperCase(), style: ty.caps(), textAlign: TextAlign.right),
+                  child: Text(tr('This PC'), style: ty.head(), textAlign: TextAlign.right),
                 ),
                 SizedBox(
                   width: 84,
-                  child: Text(tr('Target').toUpperCase(), style: ty.caps(), textAlign: TextAlign.right),
+                  child: Text(tr('Target'), style: ty.head(), textAlign: TextAlign.right),
                 ),
                 const SizedBox(width: 18),
-                Expanded(flex: 4, child: Text(tr('Difference').toUpperCase(), style: ty.caps())),
+                Expanded(flex: 4, child: Text(tr('Difference'), style: ty.head())),
               ],
             ),
           ),
@@ -349,7 +344,7 @@ class _DbCompareDialogState extends State<DbCompareDialog> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(title.toUpperCase(), style: ty.caps(color: color)),
+          Text(title, style: ty.head(color: color)),
           const SizedBox(height: 6),
           ConstrainedBox(
             constraints: const BoxConstraints(maxHeight: 260),

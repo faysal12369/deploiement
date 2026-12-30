@@ -10,15 +10,10 @@ import 'package:path/path.dart' as p;
 import 'package:deploiement/models.dart';
 import 'package:deploiement/operations.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-final src = Directory(p.join(Directory.systemTemp.path, 'deploiement-missing-db'));
-const targetDir = r'C:\xampp8\htdocs\MISSING_DB';
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
+final src = Directory(p.join(Directory.systemTemp.path, 'deploiement-missing-db'));
+final targetDir = '$htdocs\\MISSING_DB';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();

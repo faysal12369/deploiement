@@ -5,7 +5,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:deploiement/app_state.dart';
@@ -15,29 +14,9 @@ import 'package:deploiement/operations.dart';
 import 'package:deploiement/sql_view.dart';
 import 'package:deploiement/theme.dart';
 
-const mysqlExe = r'C:\xampp8\mysql\bin\mysql.exe';
-const targetDir = r'C:\xampp8\htdocs\SQL_DEMO';
+import 'support.dart';
 
-Future<String> sql(String q, {String db = ''}) async {
-  final r = await Process.run(mysqlExe, ['-u', 'root', '-N', '-B', if (db.isNotEmpty) db, '-e', q]);
-  if (r.exitCode != 0) throw StateError('${r.stderr}');
-  return '${r.stdout}'.trim();
-}
-
-Future<void> fonts() async {
-  Future<void> load(String family, List<String> files) async {
-    final l = FontLoader(family);
-    for (final f in files.where((f) => File(f).existsSync())) {
-      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
-    }
-    await l.load();
-  }
-
-  await load('Segoe UI', [r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeuib.ttf']);
-  await load('Cascadia Mono', File(r'C:\Windows\Fonts\CascadiaMono.ttf').existsSync() ? [r'C:\Windows\Fonts\CascadiaMono.ttf'] : [r'C:\Windows\Fonts\consola.ttf']);
-  await load('Bahnschrift', [r'C:\Windows\Fonts\bahnschrift.ttf']);
-  await load('MaterialIcons', [r'D:\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf']);
-}
+final targetDir = '$htdocs\\SQL_DEMO';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();

@@ -2,7 +2,6 @@
 // right click on it in the side panel, its "⋯" button, the "More" menu of a target, the bin of a project page.
 // Always after a confirmation, "Undo" puts it back; its last checks and history go with it. Nothing on a server.
 // Run: flutter test test/delete_test.dart --update-goldens
-import 'dart:io';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -15,20 +14,7 @@ import 'package:deploiement/main.dart';
 import 'package:deploiement/models.dart';
 import 'package:deploiement/results.dart';
 
-Future<void> fonts() async {
-  Future<void> load(String family, List<String> files) async {
-    final l = FontLoader(family);
-    for (final f in files.where((f) => File(f).existsSync())) {
-      l.addFont(Future.value(ByteData.sublistView(File(f).readAsBytesSync())));
-    }
-    await l.load();
-  }
-
-  await load('Segoe UI', [r'C:\Windows\Fonts\segoeui.ttf', r'C:\Windows\Fonts\seguisb.ttf', r'C:\Windows\Fonts\segoeuib.ttf']);
-  await load('Bahnschrift', [r'C:\Windows\Fonts\bahnschrift.ttf']);
-  await load('Cascadia Mono', [r'C:\Windows\Fonts\CascadiaMono.ttf', r'C:\Windows\Fonts\consola.ttf']);
-  await load('MaterialIcons', [r'D:\flutter\bin\cache\artifacts\material_fonts\MaterialIcons-Regular.otf']);
-}
+import 'support.dart';
 
 Target target(String name) => Target.create()
   ..name = name

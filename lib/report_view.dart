@@ -9,8 +9,8 @@ import 'app_state.dart';
 import 'db_compare_view.dart';
 import 'diff.dart';
 import 'diff_view.dart';
-import 'motion.dart';
 import 'i18n.dart';
+import 'format.dart';
 import 'models.dart';
 import 'operations.dart';
 import 'pickers.dart';
@@ -38,9 +38,7 @@ class _ReportViewState extends State<ReportView> {
   /// synced rows. Opened in the browser once written.
   Future<void> _saveReport() async {
     final r = widget.r, app = widget.app, pr = widget.project, t = widget.target;
-    String two(int n) => n.toString().padLeft(2, '0');
-    final d = r.time;
-    final name = 'simulation-${t.name}-${d.year}${two(d.month)}${two(d.day)}-${two(d.hour)}${two(d.minute)}.html'.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
+    final name = safeName('simulation-${t.name}-${stamp(r.time)}.html');
     final loc = await pickSaveFile(name: name, filter: 'HTML (*.html)|*.html');
     if (loc == null) return;
     app.notify(tr('Preparing the report…'),
@@ -92,9 +90,8 @@ class _ReportViewState extends State<ReportView> {
     final r = widget.r;
     final ty = Ty.of(context);
     final p = ty.p;
-    String two(int n) => n.toString().padLeft(2, '0');
     final today = DateUtils.isSameDay(r.time, DateTime.now()); // a simulation kept from another day shows its date
-    final hh = '${today ? '' : '${two(r.time.day)}/${two(r.time.month)} '}${two(r.time.hour)}:${two(r.time.minute)}';
+    final hh = '${today ? '' : '${two(r.time.day)}/${two(r.time.month)} '}${hourMinute(r.time)}';
     final files = r.newFiles.length + r.changedFiles.length + r.removedFiles.length;
     final rows = r.rowsAdded + r.rowsUpdated;
     final tables = r.missing.where((m) => m.$2 == null).length;
@@ -103,17 +100,12 @@ class _ReportViewState extends State<ReportView> {
     final structure = r.localStructure != null && r.targetStructure != null ? compareStructures(r.localStructure!, r.targetStructure!) : null;
     final differs = structure?.where((x) => x.state != Diff.same).toList() ?? const [];
 
-    return staggered([
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       // HEADLINE
       AppCard(
         padding: const EdgeInsets.fromLTRB(18, 14, 12, 14),
         child: Row(children: [
-          Container(
-            width: 38,
-            height: 38,
-            decoration: BoxDecoration(color: (r.upToDate ? p.added : p.accent).withValues(alpha: .12), borderRadius: BorderRadius.circular(10)),
-            child: Icon(r.upToDate ? Icons.check_circle_outline : Icons.upload_outlined, color: r.upToDate ? p.added : p.accent, size: 21),
-          ),
+          Icon(r.upToDate ? Icons.check_circle_outline : Icons.upload_outlined, color: r.upToDate ? p.added : p.accent, size: 22),
           const SizedBox(width: 14),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -132,10 +124,8 @@ class _ReportViewState extends State<ReportView> {
       // FIGURES
       TileRow([
         StatTile(
-          icon: Icons.description_outlined,
           label: tr('Files'),
           value: fmtInt(files),
-          color: files == 0 ? p.added : p.changed,
           caption: [
             pl(r.newFiles.length, '{n} new', '{n} new', '{n} nouveau', '{n} nouveaux'),
             pl(r.changedFiles.length, '{n} changed', '{n} changed', '{n} modifié', '{n} modifiés'),
@@ -143,10 +133,8 @@ class _ReportViewState extends State<ReportView> {
           ].join(' · '),
         ),
         StatTile(
-          icon: Icons.schema_outlined,
           label: tr('Migrations'),
           value: r.dbOk ? fmtInt(r.migrations.length) : '—',
-          color: r.migrations.isEmpty ? null : p.accent,
           caption: !r.dbOk
               ? tr('No database on the target')
               : (r.baseline.isNotEmpty
@@ -154,17 +142,14 @@ class _ReportViewState extends State<ReportView> {
                   : (r.migrations.isEmpty ? tr('No structure change.') : tr('to run'))),
         ),
         StatTile(
-          icon: Icons.sync,
           label: tr('Synced rows'),
           value: r.dbOk ? fmtInt(rows) : '—',
-          color: rows == 0 ? null : p.changed,
           caption: [
             pl(r.rowsAdded, '+{n} added', '+{n} added', '+{n} ajoutée', '+{n} ajoutées'),
             pl(r.rowsUpdated, '{n} updated', '{n} updated', '{n} mise à jour', '{n} mises à jour'),
           ].join(' · '),
         ),
         StatTile(
-          icon: Icons.dns_outlined,
           label: tr('Target database'),
           value: r.summary == null ? '—' : fmtInt(r.summary!.tables),
           caption: r.summary == null
@@ -175,7 +160,6 @@ class _ReportViewState extends State<ReportView> {
       // FILES
       Section(
         tr('Files'),
-        icon: Icons.folder_open_outlined,
         meta: tr('{n} in the project', {'n': fmtInt(r.total)}),
         child: files == 0
             ? none(tr('No file to send.'))
@@ -186,7 +170,6 @@ class _ReportViewState extends State<ReportView> {
       // DATABASE
       Section(
         tr('Database'),
-        icon: Icons.schema_outlined,
         meta: !r.dbOk || r.migrations.isEmpty && r.missing.isEmpty
             ? null
             : [
@@ -229,7 +212,6 @@ class _ReportViewState extends State<ReportView> {
       if (r.dbOk && r.tables.isNotEmpty)
         Section(
           tr('Structure of the chosen tables'),
-          icon: Icons.table_chart_outlined,
           meta: r.tableChanges == 0
               ? tr('the same as on this PC')
               : '${pl(r.tableChanges, '{n} change', '{n} changes', '{n} changement', '{n} changements')}  ·  ${tr('nothing removed')}',
@@ -239,7 +221,6 @@ class _ReportViewState extends State<ReportView> {
       if (structure != null)
         Section(
           tr('Structure: this PC and the target'),
-          icon: Icons.account_tree_outlined,
           meta: differs.isEmpty
               ? tr('Same tables and columns on both sides.')
               : [
@@ -269,7 +250,6 @@ class _ReportViewState extends State<ReportView> {
       if (r.dbOk && r.sync.isNotEmpty)
         Section(
           tr('Synced data'),
-          icon: Icons.sync,
           meta: [
             pl(r.rowsAdded, '+{n} added', '+{n} added', '+{n} ajoutée', '+{n} ajoutées'),
             pl(r.rowsUpdated, '{n} updated', '{n} updated', '{n} mise à jour', '{n} mises à jour'),
@@ -282,13 +262,12 @@ class _ReportViewState extends State<ReportView> {
       if (r.summary != null)
         Section(
           tr('Target data'),
-          icon: Icons.dns_outlined,
           meta: tr('kept as they are — click a table to see its rows'),
           child: _TargetTables(r, widget.app.settings, widget.target),
         ),
       Padding(
         padding: const EdgeInsets.only(top: 14, left: 4),
-        child: Text(tr('Before deploying, the target database and files are backed up on the target. "Restore a backup…" puts them back.'), style: ty.small),
+        child: Text(tr('Before deploying, the target database and files are backed up on the target. The Backups tab puts them back.'), style: ty.small),
       ),
     ]);
   }
@@ -563,8 +542,3 @@ class _RowsGrid extends StatelessWidget {
     ]);
   }
 }
-
-/// Children that slide in one after the other.
-Widget staggered(List<Widget> children) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      for (final (i, c) in children.indexed) Appear(index: i, child: c),
-    ]);

@@ -26,7 +26,12 @@ declare(strict_types=1);
  *   import_db       load a full database copy (.sql / .sql.gz) step by step ; replace: true drops the tables first
  *   create_db       create the target database when it does not exist (its settings are known, the database is not)
  *   mark_migrations record every migration of a release as applied (after importing an up-to-date copy)
- *   restore_files   put back the files of a files backup
+ *   export          the database (.sql) or the database and the files (.zip with a manifest and checksums), made in the
+ *                   private folder, brought to the PC by the app, then removed. The target is only read
+ *   restore_check   checks a .sql / .zip and compares it with the target: nothing changed
+ *   restore_run     applies it once confirmed: recovery point, database, files, checks; an error puts everything back
+ *   restore_undo    puts back the recovery point of a restoration
+ *   fs_…            the file manager: list, search, new folder, move, bin, send, download — the project folder only
  *   summary         tables and row counts of the target database
  *   list, download, delete   files of the private folder (packages, backups)
  *   schema_sql      the structure as SQL (CREATE TABLE / VIEW), for the Delta Schéma tool
@@ -42,11 +47,16 @@ declare(strict_types=1);
 
 const TOKEN_SHA256  = '{{TOKEN_SHA256}}';   // written by the app when it places the agent
 const PRIVATE_DIR   = '{{PRIVATE_DIR}}';    // relative to this folder: ".deploy", "../.deploy-myshop"…
-const AGENT_VERSION = 9;
+const AGENT_VERSION = 10;
 const WORK_SECONDS  = 15.0;                 // work per request; long tasks resume where they stopped
 /** Columns that name a row when two databases are compared, the first present wins (after the key). */
 const DP_LABELS = ['numero', 'code', 'raison_sociale', 'nom', 'name', 'title', 'titre', 'intitule', 'libelle', 'label',
                    'full_name', 'username', 'email', 'objet', 'setting_key', 'designation', 'slug', 'sku'];
+/** Files that hold secrets: never in an export, never written by a restoration, never shown by the file manager. */
+const DP_SENSITIVE = ['.env', '.env.*', '*.env', 'wp-config.php', '*.local.php', '.htpasswd', 'auth.json', '*.pem', '*.key', '*.pfx', '*.p12', '*.ppk', 'id_rsa*',
+    'id_ed25519*', '.aws/', '.ssh/', 'credentials*.json', 'service-account*.json', '.git-credentials', '.my.cnf', '.netrc', '.pgpass'];
+/** Settings of a session carried from one step of a load to the next. */
+const DP_SESSION = ['sql_mode', 'time_zone', 'foreign_key_checks', 'unique_checks', 'character_set_client', 'character_set_results', 'collation_connection'];
 
 define('DP_ROOT', str_replace('\\', '/', __DIR__));
 define('DP_START', microtime(true));
@@ -83,6 +93,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
 
 $A = (string)($_GET['a'] ?? '');
 $P = $A === 'upload' ? $_GET : (json_decode((string)file_get_contents('php://input'), true) ?: []);
+if (is_numeric($P['step_seconds'] ?? null)) {
+    $GLOBALS['dp_seconds'] = max(0.0, min(WORK_SECONDS - 2, (float)$P['step_seconds']));
+}
 
 try {
     dpPrepare();
@@ -104,7 +117,21 @@ try {
         'import_db'       => aImportDb($P),
         'create_db'       => aCreateDb(),
         'mark_migrations' => aMarkMigrations($P),
-        'restore_files'   => aRestoreFiles($P),
+        'export'          => aExport($P),
+        'restore_check'   => aRestoreCheck($P),
+        'restore_run'     => aRestoreRun($P),
+        'restore_undo'    => aRestoreUndo($P),
+        'job_delete'      => aJobDelete($P),
+        'fs_list'         => aFsList($P),
+        'fs_search'       => aFsSearch($P),
+        'fs_mkdir'        => aFsMkdir($P),
+        'fs_move'         => aFsMove($P),
+        'fs_delete'       => aFsDelete($P),
+        'fs_bin'          => aFsBin(),
+        'fs_bin_do'       => aFsBinDo($P),
+        'fs_put'          => aFsPut($P),
+        'fs_read'         => aFsRead($P),
+        'fs_download'     => aFsDownload($P),
         'summary'         => dpSummary(dpPdo()),
         'counts'          => ['ok' => true, 'tables' => (object)dpCounts(dpPdo())],
         'list'            => aList(),
@@ -264,16 +291,7 @@ function dpWrite(string $path, string $content): void
     if (file_put_contents($tmp, $content) === false) {
         throw new RuntimeException('Cannot write ' . $path);
     }
-    if (!@rename($tmp, $path)) {
-        @unlink($path);
-        if (!@rename($tmp, $path)) {
-            @unlink($tmp);
-            throw new RuntimeException('Cannot replace ' . $path);
-        }
-    }
-    if (function_exists('opcache_invalidate')) {
-        @opcache_invalidate($path, true);
-    }
+    dpSwapIn($tmp, $path);
 }
 
 function dpLastManifest(): ?array
@@ -463,13 +481,14 @@ final class SqlReader
     private int $pos;
     private string $delim = ';';
 
-    public function __construct(string $file, int $pos = 0)
+    public function __construct(string $file, int $pos = 0, string $delim = ';')
     {
         $fh = fopen($file, 'rb');
         if ($fh === false) {
             throw new RuntimeException('Cannot read ' . $file);
         }
         $this->fh = $fh;
+        $this->delim = $delim;
         $this->pos = $pos;
         fseek($this->fh, $pos);
     }
@@ -477,6 +496,12 @@ final class SqlReader
     public function position(): int
     {
         return $this->pos;
+    }
+
+    /** The delimiter in force: to go on from a position, it must be known too. */
+    public function delimiter(): string
+    {
+        return $this->delim;
     }
 
     public function next(): ?string
@@ -666,38 +691,293 @@ function dpRunSql(PDO $pdo, string $sql, string $label): int
 }
 
 // =====================================================================================================================
-//  Dump (backup on the target, copy of the local database in CLI mode)
+//  Long jobs: their state stays on the target (work/<id>/job.json), one step at a time (lock). A step asked again after
+//  a cut connection waits for the one still running, then goes on from where it really stopped: nothing written twice.
 // =====================================================================================================================
 
-/** One step of a dump into a .sql.gz: tables in order, 2 000 rows per read, INSERTs of at most 256 KB. */
+function dpJobDir(string $id): string
+{
+    return dpPrivate('work/' . dpSafeName($id));
+}
+
+function dpJobLoad(string $id): ?array
+{
+    $f = dpPrivate('work') . '/' . dpSafeName($id) . '/job.json';
+    $s = is_file($f) ? json_decode((string)file_get_contents($f), true) : null;
+    return is_array($s) ? $s : null;
+}
+
+function dpJobSave(array $s): void
+{
+    dpWrite(dpJobDir($s['id']) . '/job.json', (string)json_encode($s, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+}
+
+/**
+ * One step of a job. $start gives its first state; $step works on it and returns null (not finished: "progress" is in
+ * the state) or the final answer, kept so that the same question gets the same answer. $died: the step before never
+ * ended (PHP stopped by the host, server restarted).
+ */
+function dpJob(string $kind, array $p, callable $start, callable $step): array
+{
+    $id = dpSafeName($p['state']['id'] ?? $p['job'] ?? (date('Ymd-His') . '-' . bin2hex(random_bytes(8))));
+    $lock = fopen(dpJobDir($id) . '/lock', 'c');
+    if ($lock === false || !flock($lock, LOCK_EX)) {
+        throw new RuntimeException('Cannot lock the job ' . $id);
+    }
+    try {
+        $s = dpJobLoad($id);
+        if ($s === null) {
+            if (isset($p['state']['id'])) {
+                throw new RuntimeException('This job is no longer on the target: start again.');
+            }
+            dpJobPurge($id);
+            $s = $start($id) + ['id' => $id, 'kind' => $kind, 'started' => microtime(true), 'running' => false, 'steps' => 0];
+            dpJobSave($s);
+        }
+        if ($s['kind'] !== $kind) {
+            throw new RuntimeException('This job is of another kind.');
+        }
+        if (isset($s['result'])) {
+            return $s['result'];
+        }
+        $died = (bool)$s['running'];
+        $s['running'] = true;
+        $s['steps']++;
+        dpJobSave($s);
+        try {
+            $r = $step($s, $died);
+        } catch (\Throwable $e) {
+            $s['running'] = false;
+            $s['error'] = $e->getMessage();
+            dpJobSave($s);
+            throw $e;
+        }
+        $s['running'] = false;
+        if ($r !== null) {
+            $s['result'] = $r = $r + ['ok' => true, 'done' => true, 'id' => $id, 'seconds' => round(microtime(true) - $s['started'], 1)];
+        }
+        dpJobSave($s);
+        return $r ?? ['ok' => true, 'done' => false, 'state' => ['id' => $id], 'progress' => (string)($s['progress'] ?? ''), 'step' => $s['step'] ?? null];
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+/** Jobs left behind for two days are removed — never a restoration that stopped halfway. */
+function dpJobPurge(string $but = ''): void
+{
+    foreach (glob(dpPrivate('work') . '/*', GLOB_ONLYDIR) ?: [] as $d) {
+        $id = basename($d);
+        if ($id === $but || (int)@filemtime(is_file($d . '/job.json') ? $d . '/job.json' : $d) > time() - 172800) {
+            continue;
+        }
+        $s = dpJobLoad($id);
+        if (($s['kind'] ?? '') === 'restore_run' && !isset($s['result'])) {
+            continue;
+        }
+        dpRemoveTree($d);
+    }
+    foreach (glob(dpPrivate('packages') . '/{restore-,fs-}*', GLOB_BRACE) ?: [] as $f) {   // sent, then the app was closed
+        if (is_file($f) && (int)filemtime($f) < time() - 172800) {
+            @unlink($f);
+        }
+    }
+}
+
+/** A symbolic link, or a Windows junction (for PHP neither a link, nor always a folder): it leads elsewhere, it is never followed. */
+function dpIsLink(string $abs): bool
+{
+    if (is_link($abs)) {
+        return true;
+    }
+    if (PHP_OS_FAMILY !== 'Windows' || is_file($abs)) {
+        return false;
+    }
+    $real = realpath($abs);
+    return $real === false || mb_strtolower($real) !== mb_strtolower(rtrim((string)realpath(dirname($abs)), '\\') . '\\' . basename($abs));
+}
+
+/** Deletes a folder of the private folder, never anything else; a link is removed, not followed. */
+function dpRemoveTree(string $d): void
+{
+    $d = str_replace('\\', '/', $d);
+    $in = dpPrivate() . '/';
+    if (!str_starts_with($d, $in) || str_contains(substr($d, strlen($in)), '..') || !is_dir($d)) {
+        return;
+    }
+    foreach (array_diff(scandir($d) ?: [], ['.', '..']) as $n) {
+        $f = $d . '/' . $n;
+        if (dpIsLink($f)) {
+            @unlink($f) || @rmdir($f);   // the link itself
+        } elseif (is_dir($f)) {
+            dpRemoveTree($f);
+        } else {
+            @unlink($f);
+        }
+    }
+    @rmdir($d);
+}
+
+// =====================================================================================================================
+//  Dump: the whole database as SQL (backup on the target, export, copy of the local database in CLI mode)
+//  Tables with their rows, keys, foreign keys and counters, then functions and procedures, views, triggers, events.
+//  Plain SQL: any MySQL client can load it.
+// =====================================================================================================================
+
+function dpDumpState(PDO $pdo, string $db): array
+{
+    return ['tables' => dpTables($pdo), 'i' => 0, 'last' => null, 'offset' => 0, 'db' => $db, 'rows' => [], 'len' => 0, 'steps' => 0,
+        'objects' => ['views' => 0, 'routines' => 0, 'triggers' => 0, 'events' => 0], 'warnings' => [], 'done' => false];
+}
+
+/** Columns of a table for a dump: name => [kind, SQL expression to read it]; generated columns are left out. */
+function dpDumpColumns(PDO $pdo, string $t): array
+{
+    $st = $pdo->prepare('SELECT COLUMN_NAME c, DATA_TYPE d, EXTRA e FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION');
+    $st->execute([$t]);
+    $out = [];
+    foreach ($st->fetchAll() as $r) {
+        if (preg_match('/VIRTUAL|STORED|PERSISTENT/i', (string)$r['e']) === 1) {
+            continue;
+        }
+        $c = (string)$r['c'];
+        $d = strtolower((string)$r['d']);
+        $kind = match (true) {
+            in_array($d, ['tinyint', 'smallint', 'mediumint', 'int', 'bigint', 'year'], true) => 'int',
+            $d === 'float', $d === 'double', $d === 'real' => 'float',
+            $d === 'bit' => 'bit',
+            str_contains($d, 'binary'), str_contains($d, 'blob'), $d === 'vector', str_contains($d, 'point'), str_contains($d, 'polygon'),
+                str_contains($d, 'linestring'), str_starts_with($d, 'geom') => 'binary',
+            in_array($d, ['char', 'varchar', 'date', 'datetime', 'timestamp', 'decimal'], true) => 'text',
+            default => 'other',   // text, enum, set, json, time, uuid…: written like text, not used to page
+        };
+        // a FLOAT is shown rounded: read as the double it really is
+        $out[$c] = [$kind, match (true) {
+            $d === 'float' => '(' . dpQ($c) . ' + 0e0)',
+            $kind === 'bit' => 'CAST(' . dpQ($c) . ' + 0 AS UNSIGNED)',
+            default => dpQ($c),
+        } . ' AS ' . dpQ($c)];
+    }
+    return $out;
+}
+
+function dpLiteral(PDO $pdo, mixed $v, string $kind): string
+{
+    return match (true) {
+        $v === null => 'NULL',
+        is_int($v) => (string)$v,
+        is_float($v) => var_export($v, true),
+        is_bool($v) => $v ? '1' : '0',
+        ($kind === 'int' || $kind === 'bit') && preg_match('/^-?\d+$/', (string)$v) === 1 => (string)$v,
+        $kind === 'binary' && $v !== '' => strlen((string)$v) <= 1048576 ? "x'" . bin2hex((string)$v) . "'" : '_binary ' . $pdo->quote((string)$v),
+        default => $pdo->quote((string)$v),
+    };
+}
+
+/** One step of a dump into a .sql or a .sql.gz. Rows are read after the last key seen: none twice, none forgotten. */
 function dpDumpStep(PDO $pdo, string $file, array &$s, float $until): void
 {
-    $gz = gzopen($file, $s['i'] === 0 && $s['offset'] === 0 && !is_file($file) ? 'wb6' : 'ab6');
-    if ($s['i'] === 0 && $s['offset'] === 0 && empty($s['head'])) {
-        gzwrite($gz, '-- Déploiement: database ' . $s['db'] . ', ' . date('Y-m-d H:i:s') . "\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\nSET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';\n\n");
-        $s['head'] = true;
+    @ini_set('serialize_precision', '-1');
+    clearstatcache(true, $file);
+    if (is_file($file) && filesize($file) > $s['len']) {   // what a stopped step wrote after the last known position
+        $h = fopen($file, 'r+b');
+        ftruncate($h, (int)$s['len']);
+        fclose($h);
     }
-    while ($s['i'] < count($s['tables']) && microtime(true) < $until) {
-        $t = (string)$s['tables'][$s['i']];
-        if ($s['offset'] === 0) {
-            $create = $pdo->query('SHOW CREATE TABLE ' . dpQ($t))->fetch(PDO::FETCH_NUM);
-            gzwrite($gz, 'DROP TABLE IF EXISTS ' . dpQ($t) . ";\n" . preg_replace('/ AUTO_INCREMENT=\d+/', '', (string)$create[1]) . ";\n");
+    $gzip = str_ends_with($file, '.gz');
+    $out = $gzip ? gzopen($file, 'ab6') : fopen($file, 'ab');
+    if ($out === false) {
+        throw new RuntimeException('Cannot write ' . basename($file));
+    }
+    $w = static function (string $x) use ($out, $gzip): void {
+        if (($gzip ? gzwrite($out, $x) : fwrite($out, $x)) !== strlen($x)) {
+            throw new RuntimeException('Cannot write the export: is the disk full?');
         }
-        $pk = array_column($pdo->query('SHOW KEYS FROM ' . dpQ($t) . " WHERE Key_name = 'PRIMARY'")->fetchAll(), 'Column_name');
-        $order = $pk !== [] ? ' ORDER BY ' . implode(', ', array_map('dpQ', $pk)) : '';
-        $rows = $pdo->query('SELECT * FROM ' . dpQ($t) . $order . ' LIMIT 2000 OFFSET ' . (int)$s['offset'])->fetchAll();
-        $head = $rows !== [] ? 'INSERT INTO ' . dpQ($t) . ' (' . implode(', ', array_map('dpQ', array_keys($rows[0]))) . ") VALUES\n" : '';
+    };
+    $zone = (string)$pdo->query('SELECT @@SESSION.time_zone')->fetchColumn();
+    $pdo->exec("SET SESSION time_zone = '+00:00'");
+    $s['steps']++;
+    try {
+        $pdo->exec('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        $pdo->exec('START TRANSACTION WITH CONSISTENT SNAPSHOT');   // every table of this step as it is at the same instant
+        if ($s['len'] === 0) {
+            $w('-- Déploiement: database ' . preg_replace('/[^\w$-]/', '_', $s['db']) . ', ' . date('Y-m-d H:i:s') . "\n-- Server version: "
+                . $pdo->query('SELECT VERSION()')->fetchColumn() . "\n\nSET NAMES utf8mb4;\nSET TIME_ZONE = '+00:00';\nSET FOREIGN_KEY_CHECKS = 0;\nSET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';\n\n");
+        }
+        do {   // at least one read, however slow the server: a step always moves forward
+            if ($s['i'] >= count($s['tables'])) {
+                break;
+            }
+            dpDumpTable($pdo, (string)$s['tables'][$s['i']], $s, $w, $until);
+        } while (microtime(true) < $until);
+        if ($s['i'] >= count($s['tables'])) {
+            dpDumpObjects($pdo, $s, $w);
+            $w("SET FOREIGN_KEY_CHECKS = 1;\n");
+            $s['done'] = true;
+        }
+    } finally {
+        $gzip ? gzclose($out) : fclose($out);
+        try {
+            $pdo->exec('COMMIT');
+            $pdo->exec('SET SESSION time_zone = ' . $pdo->quote($zone));
+        } catch (\Throwable) {
+        }
+    }
+    clearstatcache(true, $file);
+    $s['len'] = (int)filesize($file);
+}
+
+function dpDumpTable(PDO $pdo, string $t, array &$s, callable $w, float $until): void
+{
+    $cols = dpDumpColumns($pdo, $t);
+    if (!isset($s['rows'][$t])) {
+        $create = $pdo->query('SHOW CREATE TABLE ' . dpQ($t))->fetch(PDO::FETCH_NUM);
+        $w('DROP TABLE IF EXISTS ' . dpQ($t) . ";\n" . $create[1] . ";\n");
+        $s['rows'][$t] = 0;
+    }
+    $key = [];
+    foreach ($pdo->query('SHOW KEYS FROM ' . dpQ($t) . " WHERE Key_name = 'PRIMARY'")->fetchAll() as $k) {
+        $key[] = (string)$k['Column_name'];
+        if ($k['Sub_part'] !== null || !in_array($cols[$k['Column_name']][0] ?? '', ['int', 'text', 'binary'], true)) {
+            $key = [];
+            break;
+        }
+    }
+    $st = $pdo->prepare('SELECT AVG_ROW_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?');
+    $st->execute([$t]);
+    $limit = max(10, min(2000, intdiv(4194304, max(1, (int)$st->fetchColumn()))));
+    $select = 'SELECT ' . implode(', ', array_column($cols, 1)) . ' FROM ' . dpQ($t);
+    $head = 'INSERT INTO ' . dpQ($t) . ' (' . implode(', ', array_map(static fn ($c): string => dpQ((string)$c), array_keys($cols))) . ") VALUES\n";
+    do {
+        if ($key !== []) {
+            $where = '';
+            if ($s['last'] !== null) {
+                $or = [];
+                foreach ($key as $i => $c) {
+                    $and = [];
+                    for ($j = 0; $j < $i; $j++) {
+                        $and[] = dpQ($key[$j]) . ' = ' . $s['last'][$j];
+                    }
+                    $or[] = '(' . implode(' AND ', [...$and, dpQ($c) . ' > ' . $s['last'][$i]]) . ')';
+                }
+                $where = ' WHERE ' . implode(' OR ', $or);
+            }
+            $q = $select . $where . ' ORDER BY ' . implode(', ', array_map(static fn (string $c): string => dpQ($t) . '.' . dpQ($c), $key)) . ' LIMIT ' . $limit;
+        } else {
+            $q = $select . ' LIMIT ' . $limit . ' OFFSET ' . (int)$s['offset'];
+        }
+        $rows = $pdo->query($q)->fetchAll();
         $vals = [];
         $size = 0;
         foreach ($rows as $r) {
-            $v = '(' . implode(', ', array_map(static fn (mixed $x): string => match (true) {
-                $x === null => 'NULL',
-                is_int($x), is_float($x) => (string)$x,
-                is_bool($x) => $x ? '1' : '0',
-                default => $pdo->quote((string)$x),
-            }, array_values($r))) . ')';
+            $one = [];
+            foreach ($cols as $c => [$kind]) {
+                $one[] = dpLiteral($pdo, $r[$c], $kind);
+            }
+            $v = '(' . implode(', ', $one) . ')';
             if ($vals !== [] && $size + strlen($v) > 262144) {
-                gzwrite($gz, $head . implode(",\n", $vals) . ";\n");
+                $w($head . implode(",\n", $vals) . ";\n");
                 $vals = [];
                 $size = 0;
             }
@@ -705,26 +985,403 @@ function dpDumpStep(PDO $pdo, string $file, array &$s, float $until): void
             $size += strlen($v) + 2;
         }
         if ($vals !== []) {
-            gzwrite($gz, $head . implode(",\n", $vals) . ";\n");
+            $w($head . implode(",\n", $vals) . ";\n");
         }
-        if (count($rows) < 2000) {
+        $s['rows'][$t] += count($rows);
+        $s['offset'] += count($rows);
+        if (count($rows) < $limit) {
             $s['i']++;
             $s['offset'] = 0;
-            gzwrite($gz, "\n");
-        } else {
-            $s['offset'] += 2000;
+            $s['last'] = null;
+            $w("\n");
+            return;
         }
-    }
-    if ($s['i'] >= count($s['tables'])) {
-        gzwrite($gz, "SET FOREIGN_KEY_CHECKS = 1;\n");
-        $s['done'] = true;
-    }
-    gzclose($gz);
+        $end = $rows[count($rows) - 1];
+        $s['last'] = array_map(static fn (string $c): string => dpLiteral($pdo, $end[$c], $cols[$c][0]), $key);
+        unset($rows, $end);
+    } while (microtime(true) < $until);
 }
 
-function dpDumpState(PDO $pdo, string $db): array
+/** Without the account that created it: on another server that account does not exist. */
+function dpNoDefiner(string $sql): string
 {
-    return ['tables' => dpTables($pdo), 'i' => 0, 'offset' => 0, 'db' => $db, 'done' => false];
+    $head = substr($sql, 0, 1500);
+    $new = preg_replace('/\bDEFINER\s*=\s*(?:`(?:[^`]|``)*`|\'[^\']*\'|"[^"]*"|[\w.%-]+)\s*@\s*(?:`(?:[^`]|``)*`|\'[^\']*\'|"[^"]*"|[\w.%-]+)\s*/i', '', $head, 1);
+    return ($new ?? $head) . substr($sql, 1500);
+}
+
+/** Everything of a database that is not a table: [kind => [name => row of SHOW CREATE …]]; what cannot be read goes to $warnings. */
+function dpObjectNames(PDO $pdo): array
+{
+    $list = static function (string $q) use ($pdo): array {
+        try {
+            return array_map('strval', $pdo->query($q)->fetchAll(PDO::FETCH_COLUMN));
+        } catch (\Throwable) {
+            return [];
+        }
+    };
+    return [
+        'FUNCTION' => $list("SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'FUNCTION' ORDER BY 1"),
+        'PROCEDURE' => $list("SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_TYPE = 'PROCEDURE' ORDER BY 1"),
+        'VIEW' => dpTables($pdo, 'VIEW'),
+        'TRIGGER' => $list('SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() ORDER BY EVENT_OBJECT_TABLE, ACTION_TIMING, EVENT_MANIPULATION, ACTION_ORDER'),
+        'EVENT' => $list('SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE() ORDER BY 1'),
+    ];
+}
+
+function dpDumpObjects(PDO $pdo, array &$s, callable $w): void
+{
+    $mode = "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';\n";
+    foreach (dpObjectNames($pdo) as $kind => $names) {
+        if ($kind === 'VIEW' && count($names) > 1) {
+            // a view may use another one written after it: each first exists as an empty stand-in with the same columns
+            foreach ($names as $n) {
+                $c = $pdo->prepare('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION');
+                $c->execute([$n]);
+                $c = $c->fetchAll(PDO::FETCH_COLUMN);
+                if ($c !== []) {
+                    $w('DROP VIEW IF EXISTS ' . dpQ($n) . ";\nCREATE VIEW " . dpQ($n) . ' AS SELECT ' . implode(', ', array_map(static fn ($x): string => '1 AS ' . dpQ((string)$x), $c)) . ";\n");
+                }
+            }
+        }
+        foreach ($names as $n) {
+            try {
+                $r = $pdo->query('SHOW CREATE ' . $kind . ' ' . dpQ($n))->fetch();
+            } catch (\Throwable $e) {
+                $s['warnings'][] = strtolower($kind) . ' ' . $n . ' not exported: ' . $e->getMessage();
+                continue;
+            }
+            $sql = $r['Create ' . ucfirst(strtolower($kind))] ?? ($kind === 'TRIGGER' ? ($r['SQL Original Statement'] ?? null) : null);
+            if (!is_string($sql) || $sql === '') {
+                $s['warnings'][] = strtolower($kind) . ' ' . $n . ' not exported: the database user may not read it';
+                continue;
+            }
+            $sql = dpNoDefiner($sql);
+            $w('DROP ' . $kind . ' IF EXISTS ' . dpQ($n) . ";\n");
+            if ($kind === 'VIEW') {
+                $w($sql . ";\n\n");
+                $s['objects']['views']++;
+                continue;
+            }
+            if ($kind === 'EVENT') {
+                $w('SET TIME_ZONE = ' . $pdo->quote((string)($r['time_zone'] ?? 'SYSTEM')) . ";\n");
+            }
+            $w('SET SQL_MODE = ' . $pdo->quote((string)($r['sql_mode'] ?? '')) . ";\nDELIMITER ;;\n" . $sql . ";;\nDELIMITER ;\n" . $mode
+                . ($kind === 'EVENT' ? "SET TIME_ZONE = '+00:00';\n" : '') . "\n");
+            $s['objects'][['FUNCTION' => 'routines', 'PROCEDURE' => 'routines', 'TRIGGER' => 'triggers', 'EVENT' => 'events'][$kind]]++;
+        }
+    }
+    $st = $pdo->query("SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE NOT IN ('BASE TABLE', 'VIEW')");
+    foreach ($st->fetchAll(PDO::FETCH_NUM) as [$n, $type]) {
+        $s['warnings'][] = strtolower((string)$type) . ' ' . $n . ' not exported: this kind of object is not supported';
+    }
+}
+
+// =====================================================================================================================
+//  Loading a .sql: step by step, with the settings of its session (time zone, SQL mode, character set…) carried from
+//  one step to the next
+// =====================================================================================================================
+
+function dpLoadState(string $file): array
+{
+    return ['offset' => 0, 'delim' => ';', 'session' => null, 'vars' => [], 'statements' => 0, 'size' => (int)filesize($file), 'skipped' => [], 'done' => false];
+}
+
+/** Statements that mean nothing on the target: another database chosen, locks, transactions, settings of the server. */
+function dpLoadSkip(string $s): bool
+{
+    $h = ltrim((string)preg_replace('~^/\*!\d*~', '', substr($s, 0, 400)));
+    return preg_match('/^(USE|LOCK|UNLOCK|START TRANSACTION|BEGIN|COMMIT|(CREATE|ALTER)\s+(DATABASE|SCHEMA))\b/i', $h) === 1
+        || preg_match('/^SET\b.*(\bGLOBAL\b|\bPERSIST|\bPASSWORD\b|GTID_PURGED|SQL_LOG_BIN|\bAUTOCOMMIT\b|SQL_NOTES)/is', $h) === 1;
+}
+
+
+function dpLoadStep(PDO $pdo, string $file, array &$s, float $until): void
+{
+    if ($s['session'] !== null) {
+        foreach ($s['session'] as $k => $v) {
+            $pdo->exec('SET SESSION ' . $k . ' = ' . ($v === null ? 'NULL' : (is_numeric($v) ? $v : $pdo->quote((string)$v))));
+        }
+        foreach ($s['vars'] as $k => $v) {
+            $pdo->exec('SET @' . $k . ' = ' . ($v === null ? 'NULL' : (is_numeric($v) ? $v : $pdo->quote((string)$v))));
+        }
+    }
+    $r = new SqlReader($file, (int)$s['offset'], (string)$s['delim']);
+    $pdo->exec('SET autocommit = 0');
+    try {
+        do {
+            $q = $r->next();
+            if ($q === null) {
+                $s['done'] = true;
+                break;
+            }
+            if (!dpLoadSkip($q)) {
+                if (preg_match('/^(\/\*!\d+\s*)?SET\b/i', $q) === 1 && preg_match_all('/@(\w+)\s*:?=/', $q, $m) > 0) {
+                    foreach ($m[1] as $v) {
+                        $s['vars'][$v] = null;
+                    }
+                }
+                if (preg_match('/^(\/\*!\d+\s*)?CREATE\b/i', $q) === 1) {
+                    $q = dpNoDefiner($q);
+                }
+                try {
+                    $pdo->exec($q);
+                } catch (\PDOException $e) {
+                    // a function, trigger or event this database user may not create: said, the rest goes on
+                    if (in_array((int)($e->errorInfo[1] ?? 0), [1227, 1370, 1419], true) && preg_match('/^\W*(?:!\d+\s*)?CREATE\b.{0,200}?\b(FUNCTION|PROCEDURE|TRIGGER|EVENT)\s+(\S+)/is', $q, $m) === 1) {
+                        $s['skipped'][] = strtolower($m[1]) . ' ' . trim($m[2], '`(') . ': ' . ($e->errorInfo[2] ?? '');
+                    } else {
+                        throw new RuntimeException(($e->errorInfo[2] ?? $e->getMessage()) . ' — in: ' . mb_substr(preg_replace('/\s+/', ' ', mb_scrub(substr($q, 0, 1200))) ?? '', 0, 300));
+                    }
+                }
+                $s['statements']++;
+            }
+            $s['offset'] = $r->position();
+            $s['delim'] = $r->delimiter();
+        } while (microtime(true) < $until);
+        $pdo->exec('COMMIT');
+        if (!$s['done']) {
+            $s['session'] = $pdo->query('SELECT ' . implode(', ', array_map(static fn (string $k): string => '@@SESSION.' . $k . ' AS ' . $k, DP_SESSION)))->fetch();
+            foreach (array_keys($s['vars']) as $v) {
+                $s['vars'][$v] = $pdo->query('SELECT @' . $v)->fetchColumn();
+            }
+        }
+    } finally {
+        try {
+            $pdo->exec('COMMIT');
+            $pdo->exec("SET autocommit = 1, SESSION sql_mode = 'NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO', foreign_key_checks = 0");
+            $pdo->exec('SET NAMES utf8mb4');
+        } catch (\Throwable) {
+        }
+    }
+    $s['progress'] = (int)round(100 * $s['offset'] / max(1, (int)$s['size']));
+}
+
+/** Drops tables, and the other objects of the database when $names is null: before a full copy is loaded. */
+function dpDropAll(PDO $pdo): void
+{
+    $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+    foreach (dpObjectNames($pdo) as $kind => $names) {
+        foreach ($names as $n) {
+            $pdo->exec('DROP ' . $kind . ' IF EXISTS ' . dpQ($n));
+        }
+    }
+    foreach (dpTables($pdo) as $t) {
+        $pdo->exec('DROP TABLE IF EXISTS ' . dpQ($t));
+    }
+}
+
+/** A .sql or .sql.gz (also made of several gzip members) as a plain .sql. */
+function dpPlainSql(string $src, string $dest): void
+{
+    $in = str_ends_with($src, '.gz') ? gzopen($src, 'rb') : fopen($src, 'rb');
+    $out = fopen($dest, 'wb');
+    if ($in === false || $out === false) {
+        throw new RuntimeException('Cannot read ' . basename($src));
+    }
+    $gz = str_ends_with($src, '.gz');
+    while (!($gz ? gzeof($in) : feof($in))) {
+        $b = (string)($gz ? gzread($in, 1048576) : fread($in, 1048576));
+        if ($b === '' && $gz && !gzeof($in)) {
+            throw new RuntimeException('Damaged archive: ' . basename($src));
+        }
+        if (fwrite($out, $b) !== strlen($b)) {
+            throw new RuntimeException('Cannot write on the target: is the disk full?');
+        }
+    }
+    $gz ? gzclose($in) : fclose($in);
+    fclose($out);
+}
+
+// =====================================================================================================================
+//  Writing a ZIP step by step (ZipArchive writes the whole archive again each time a file is added): each file is read
+//  once, compressed, and its SHA-256 noted. Beyond 4 GB: ZIP64.
+// =====================================================================================================================
+
+final class DpZip
+{
+    /** @var resource */
+    private $z;
+    /** @var resource */
+    private $c;
+    private const STORED = ['zip', 'gz', 'bz2', 'xz', '7z', 'rar', 'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'mp4', 'mov', 'avi', 'webm', 'mp3', 'ogg', 'm4a',
+        'woff', 'woff2', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'apk', 'jar', 'phar'];
+
+    /** $s: ['pos' => 0, 'cd' => 0, 'n' => 0], kept in the job; what a stopped step wrote after it is cut off. */
+    public function __construct(private string $file, private array &$s)
+    {
+        $this->z = self::at($file, (int)$s['pos']);
+        $this->c = self::at($file . '.cd', (int)$s['cd']);
+    }
+
+    public static function state(): array
+    {
+        return ['pos' => 0, 'cd' => 0, 'n' => 0];
+    }
+
+    /** @return resource */
+    private static function at(string $f, int $pos)
+    {
+        $h = fopen($f, 'c+b');
+        if ($h === false) {
+            throw new RuntimeException('Cannot write ' . basename($f));
+        }
+        ftruncate($h, $pos);
+        fseek($h, $pos);
+        return $h;
+    }
+
+    private static function put($h, string $b): void
+    {
+        if (fwrite($h, $b) !== strlen($b)) {
+            throw new RuntimeException('Cannot write the archive: is the disk full?');
+        }
+    }
+
+    private static function dos(int $t): string
+    {
+        $d = getdate(max($t, 315619200));
+        return pack('vv', ($d['hours'] << 11) | ($d['minutes'] << 5) | ($d['seconds'] >> 1), (($d['year'] - 1980) << 9) | ($d['mon'] << 5) | $d['mday']);
+    }
+
+    private function central(string $name, int $at, int $method, string $time, int $crc, int $csize, int $size, int $attr): void
+    {
+        $max = 0xFFFFFFFF;
+        $x = '';
+        if ($size >= $max || $csize >= $max || $at >= $max) {
+            $x = ($size >= $max || $csize >= $max ? pack('PP', $size, $csize) : '') . ($at >= $max ? pack('P', $at) : '');
+            $x = pack('vv', 1, strlen($x)) . $x;
+            if ($size >= $max || $csize >= $max) {
+                $size = $csize = $max;
+            }
+            $at = min($at, $max);
+        }
+        $b = pack('Vvvvv', 0x02014b50, 0x0300 | 45, $x === '' ? 20 : 45, 0x0800, $method) . $time
+            . pack('VVVvvvvvVV', $crc, $csize, $size, strlen($name), strlen($x), 0, 0, 0, $attr, $at) . $name . $x;
+        self::put($this->c, $b);
+        $this->s['cd'] += strlen($b);
+        $this->s['n']++;
+    }
+
+    /** @return array{size:int, sha256:string} */
+    public function addFile(string $name, string $path): array
+    {
+        $in = @fopen($path, 'rb');
+        if ($in === false) {
+            throw new DpUnreadable($name);
+        }
+        clearstatcache(true, $path);
+        $big = (int)@filesize($path) > 4000000000;
+        $deflate = function_exists('deflate_init') && !in_array(strtolower(pathinfo($name, PATHINFO_EXTENSION)), self::STORED, true);
+        $at = (int)$this->s['pos'];
+        $time = self::dos((int)@filemtime($path));
+        $method = $deflate ? 8 : 0;
+        self::put($this->z, pack('Vvvv', 0x04034b50, $big ? 45 : 20, 0x0800, $method) . $time . pack('VVVvv', 0, 0, 0, strlen($name), $big ? 20 : 0) . $name . ($big ? pack('vvPP', 1, 16, 0, 0) : ''));
+        $sha = hash_init('sha256');
+        $crc = hash_init('crc32b');
+        $size = $csize = 0;
+        $d = $deflate ? deflate_init(ZLIB_ENCODING_RAW, ['level' => 6]) : null;
+        while (!feof($in)) {
+            $b = fread($in, 1048576);
+            if ($b === false) {
+                fclose($in);
+                fseek($this->z, $at);
+                ftruncate($this->z, $at);
+                throw new DpUnreadable($name);
+            }
+            $size += strlen($b);
+            hash_update($sha, $b);
+            hash_update($crc, $b);
+            $o = $deflate ? (string)deflate_add($d, $b, ZLIB_NO_FLUSH) : $b;
+            $csize += strlen($o);
+            self::put($this->z, $o);
+        }
+        fclose($in);
+        if ($deflate) {
+            $o = (string)deflate_add($d, '', ZLIB_FINISH);
+            $csize += strlen($o);
+            self::put($this->z, $o);
+        }
+        $end = ftell($this->z);
+        $crc = (int)hexdec(hash_final($crc));
+        fseek($this->z, $at + 14);
+        self::put($this->z, pack('VVV', $crc, $big ? 0xFFFFFFFF : $csize, $big ? 0xFFFFFFFF : $size));
+        if ($big) {
+            fseek($this->z, $at + 30 + strlen($name) + 4);
+            self::put($this->z, pack('PP', $size, $csize));
+        }
+        fseek($this->z, $end);
+        $this->central($name, $at, $method, $time, $crc, $csize, $size, (0o100644 << 16));
+        $this->s['pos'] = $end;
+        return ['size' => $size, 'sha256' => hash_final($sha)];
+    }
+
+    /** Kept as it is, not compressed: its place in the archive is known before its content. */
+    public function addText(string $name, string $text): void
+    {
+        $at = (int)$this->s['pos'];
+        $time = self::dos(time());
+        $crc = crc32($text);
+        $b = pack('Vvvv', 0x04034b50, 20, 0x0800, 0) . $time . pack('VVVvv', $crc, strlen($text), strlen($text), strlen($name), 0) . $name . $text;
+        self::put($this->z, $b);
+        $this->s['pos'] += strlen($b);
+        $this->central($name, $at, 0, $time, $crc, strlen($text), strlen($text), (0o100644 << 16));
+    }
+
+    public function addFolder(string $name): void
+    {
+        $at = (int)$this->s['pos'];
+        $time = self::dos(time());
+        $name = rtrim($name, '/') . '/';
+        $b = pack('Vvvv', 0x04034b50, 20, 0x0800, 0) . $time . pack('VVVvv', 0, 0, 0, strlen($name), 0) . $name;
+        self::put($this->z, $b);
+        $this->s['pos'] += strlen($b);
+        $this->central($name, $at, 0, $time, 0, 0, 0, (0o40755 << 16) | 0x10);
+    }
+
+    /** The size the archive will have once texts of these [name => length] are added and it is closed. */
+    public function finalSize(array $texts): int
+    {
+        $pos = (int)$this->s['pos'];
+        $cd = (int)$this->s['cd'];
+        $n = (int)$this->s['n'];
+        foreach ($texts as $name => $len) {
+            $cd += 46 + strlen($name) + ($pos >= 0xFFFFFFFF ? 12 : 0);
+            $pos += 30 + strlen($name) + $len;
+            $n++;
+        }
+        return $pos + $cd + 22 + ($n >= 0xFFFF || $pos >= 0xFFFFFFFF || $cd >= 0xFFFFFFFF ? 76 : 0);
+    }
+
+    public function close(bool $finish = false): void
+    {
+        if (!is_resource($this->z)) {
+            return;
+        }
+        if ($finish) {
+            $at = (int)$this->s['pos'];
+            $len = (int)$this->s['cd'];
+            $n = (int)$this->s['n'];
+            fseek($this->c, 0);
+            if (stream_copy_to_stream($this->c, $this->z) !== $len) {
+                throw new RuntimeException('Cannot write the archive: is the disk full?');
+            }
+            if ($n >= 0xFFFF || $at >= 0xFFFFFFFF || $len >= 0xFFFFFFFF) {
+                self::put($this->z, pack('VPvvVVPPPP', 0x06064b50, 44, 45, 45, 0, 0, $n, $n, $len, $at) . pack('VVPV', 0x07064b50, 0, $at + $len, 1));
+            }
+            self::put($this->z, pack('VvvvvVVv', 0x06054b50, 0, 0, min($n, 0xFFFF), min($n, 0xFFFF), min($len, 0xFFFFFFFF), min($at, 0xFFFFFFFF), 0));
+        }
+        fclose($this->z);
+        fclose($this->c);
+        if ($finish) {
+            @unlink($this->file . '.cd');
+        }
+    }
+}
+
+/** A file that cannot be read (rights, removed meanwhile): said in the result, the rest goes on. */
+final class DpUnreadable extends RuntimeException
+{
 }
 
 // =====================================================================================================================
@@ -887,7 +1544,7 @@ function dpSyncExport(PDO $pdo, array $wanted, string $out): array
 /** Columns computed by the database (GENERATED): never written. */
 function dpGenerated(PDO $pdo, string $t): array
 {
-    $st = $pdo->prepare("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND EXTRA LIKE '%GENERATED%'");
+    $st = $pdo->prepare("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND EXTRA REGEXP 'VIRTUAL|STORED|PERSISTENT'");
     $st->execute([$t]);
     return array_map('strval', $st->fetchAll(PDO::FETCH_COLUMN));
 }
@@ -1248,13 +1905,14 @@ function aStatus(): array
     $m = dpLastManifest();
     $e = [
         'ok' => true, 'agent' => AGENT_VERSION, 'agent_sha1' => (string)sha1_file(__FILE__),
-        'features' => ['file', 'compare', 'update_agent', 'row_values', 'row_grid', 'table', 'structure', 'clone', 'schema_sql', 'inventory', 'sql', 'tables', 'sync_steps', 'counts', 'create_db'], 'php' => PHP_VERSION, 'os' => PHP_OS_FAMILY,
+        'features' => ['file', 'compare', 'update_agent', 'row_values', 'row_grid', 'table', 'structure', 'clone', 'schema_sql', 'inventory', 'sql', 'tables', 'sync_steps', 'counts', 'create_db', 'export', 'restore', 'fs'], 'php' => PHP_VERSION, 'os' => PHP_OS_FAMILY,
         'server' => (string)($_SERVER['SERVER_SOFTWARE'] ?? ''), 'extensions' => $ext,
         'root' => DP_ROOT, 'writable' => is_writable(DP_ROOT), 'private' => str_replace('\\', '/', dpPrivate()),
         'files' => count(array_diff(scandir(DP_ROOT) ?: [], ['.', '..'])),
         'release' => $m !== null ? ['label' => $m['label'] ?? '', 'date' => $m['date'] ?? '', 'source' => $m['source'] ?? '', 'project' => $m['project'] ?? ''] : null,
         'limits' => ['memory_limit' => ini_get('memory_limit'), 'max_execution_time' => ini_get('max_execution_time'),
             'upload_max_filesize' => ini_get('upload_max_filesize'), 'post_max_size' => ini_get('post_max_size')],
+        'restore' => dpPendingRestore(),
         'disk_free_mb' => ($f = @disk_free_space(DP_ROOT)) !== false ? (int)($f / 1048576) : null,
     ];
     try {
@@ -1379,68 +2037,6 @@ function aPlan(array $p): array
         $out['db_error'] = $e->getMessage();
     }
     return $out;
-}
-
-function aBackup(array $p): array
-{
-    $s = $p['state'] ?? null;
-    $withDb = (bool)($p['db'] ?? true);
-    $withFiles = (bool)($p['files'] ?? true);
-    $keep = (array)($p['keep'] ?? (dpLastManifest()['keep'] ?? []));
-    $all = (bool)($p['all'] ?? false);   // a copy of the whole site (clone): kept files (uploads, .env…) included
-    if (!is_array($s)) {
-        $id = date('Ymd-His') . '-' . bin2hex(random_bytes(3));
-        $s = ['id' => $id, 'db_done' => !$withDb, 'files' => $withFiles];
-        if ($withDb) {
-            $s['dump'] = dpDumpState(dpPdo(), (string)dpDbConfig()['name']);
-        }
-    }
-    $id = dpSafeName($s['id']);
-    if (!$s['db_done']) {
-        dpDumpStep(dpPdo(), dpPrivate('backups') . '/db-' . $id . '.sql.gz', $s['dump'], DP_START + WORK_SECONDS - 2);
-        $s['db_done'] = $s['dump']['done'];
-        if (!$s['db_done']) {
-            return ['ok' => true, 'done' => false, 'state' => $s,
-                'progress' => 'database: table ' . ($s['dump']['i'] + 1) . ' / ' . count($s['dump']['tables'])];
-        }
-    }
-    $files = [];
-    if (!empty($s['dump'])) {
-        $files[] = 'db-' . $id . '.sql.gz';
-    }
-    $s['all'] = $s['all'] ?? $all;
-    $all = (bool)$s['all'];
-    if ($s['files']) {
-        if (dpTimeLeft() < 8) {
-            return ['ok' => true, 'done' => false, 'state' => $s, 'progress' => 'files'];
-        }
-        $zip = new ZipArchive();
-        $zf = dpPrivate('backups') . '/files-' . $id . '.zip';
-        if ($zip->open($zf, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
-            throw new RuntimeException('Cannot create ' . $zf);
-        }
-        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(DP_ROOT, FilesystemIterator::SKIP_DOTS));
-        foreach ($it as $f) {
-            if (!$f->isFile()) {
-                continue;
-            }
-            $rel = ltrim(str_replace('\\', '/', substr($f->getPathname(), strlen(DP_ROOT))), '/');
-            if ($all ? !dpKept($rel, []) : !dpKept($rel, $keep)) {   // kept files are never touched by a release: not backed up
-                $zip->addFile($f->getPathname(), $rel);
-            }
-        }
-        $zip->close();
-        $files[] = 'files-' . $id . '.zip';
-    }
-    foreach (['db-*.sql.gz', 'files-*.zip'] as $g) {   // the 6 latest of each kind are kept
-        $all = glob(dpPrivate('backups') . '/' . $g) ?: [];
-        rsort($all);
-        foreach (array_slice($all, 6) as $old) {
-            @unlink($old);
-        }
-    }
-    return ['ok' => true, 'done' => true, 'files' => $files,
-        'sizes' => array_map(static fn (string $n): int => (int)@filesize(dpPrivate('backups') . '/' . $n), $files)];
 }
 
 function aMigrate(array $p): array
@@ -1808,87 +2404,6 @@ function aCreateDb(): array
     return ['ok' => true, 'created' => true, 'name' => $name];
 }
 
-/** Loads a .sql / .sql.gz from packages/ or backups/, step by step. replace: drops every table and view first. */
-function aImportDb(array $p): array
-{
-    $s = $p['state'] ?? null;
-    $pdo = dpPdo();
-    if (!is_array($s)) {
-        $folder = ($p['folder'] ?? 'packages') === 'backups' ? 'backups' : 'packages';
-        $src = dpPrivate($folder) . '/' . dpSafeName($p['file'] ?? '');
-        if (!is_file($src)) {
-            throw new RuntimeException('File not found on the target: ' . ($p['file'] ?? ''));
-        }
-        $tables = dpTables($pdo);
-        if ($tables !== [] && !($p['replace'] ?? false)) {
-            return ['ok' => false, 'code' => 'db_not_empty', 'message' => 'The target database is not empty (' . count($tables) . ' tables).'];
-        }
-        foreach (dpTables($pdo, 'VIEW') as $v) {
-            $pdo->exec('DROP VIEW IF EXISTS ' . dpQ($v));
-        }
-        foreach ($tables as $t) {
-            $pdo->exec('DROP TABLE IF EXISTS ' . dpQ($t));
-        }
-        $sql = dpPrivate('tmp') . '/import-' . date('Ymd-His') . '-' . bin2hex(random_bytes(3)) . '.sql';
-        if (str_ends_with($src, '.gz')) {
-            $in = gzopen($src, 'rb');
-            $out = fopen($sql, 'wb');
-            while (!gzeof($in)) {
-                fwrite($out, (string)gzread($in, 1048576));
-            }
-            gzclose($in);
-            fclose($out);
-        } else {
-            copy($src, $sql);
-        }
-        $s = ['sql' => basename($sql), 'offset' => 0, 'statements' => 0, 'size' => filesize($sql)];
-    }
-    $f = dpPrivate('tmp') . '/' . dpSafeName($s['sql']);
-    $r = new SqlReader($f, (int)$s['offset']);
-    while (dpTimeLeft() > 1.5) {
-        $q = $r->next();
-        if ($q === null) {
-            $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-            @unlink($f);
-            return ['ok' => true, 'done' => true, 'statements' => $s['statements'], 'tables' => count(dpTables($pdo))];
-        }
-        if (dpSkip($q)) {
-            continue;
-        }
-        try {
-            $pdo->exec($q);
-        } catch (\PDOException $e) {
-            return ['ok' => false, 'message' => 'Import stopped: ' . ($e->errorInfo[2] ?? $e->getMessage()) . ' — in: '
-                . mb_substr(preg_replace('/\s+/', ' ', $q) ?? '', 0, 300), 'state' => $s];
-        }
-        $s['statements']++;
-        $s['offset'] = $r->position();
-    }
-    return ['ok' => true, 'done' => false, 'state' => $s, 'progress' => (int)round(100 * $s['offset'] / max(1, (int)$s['size'])) . ' %'];
-}
-
-function aRestoreFiles(array $p): array
-{
-    $f = dpPrivate('backups') . '/' . dpSafeName($p['file'] ?? '');
-    $zip = new ZipArchive();
-    if (!is_file($f) || $zip->open($f) !== true) {
-        throw new RuntimeException('Unreadable files backup: ' . ($p['file'] ?? ''));
-    }
-    $keep = (array)(dpLastManifest()['keep'] ?? []);
-    $n = 0;
-    for ($i = 0; $i < $zip->numFiles; $i++) {
-        $rel = $zip->getNameIndex($i);
-        if ($rel === false || str_ends_with($rel, '/') || ($rel = dpSafePath($rel)) === null || dpKept($rel, $keep)) {
-            continue;
-        }
-        dpWrite(DP_ROOT . '/' . $rel, (string)$zip->getFromIndex($i));
-        $n++;
-    }
-    $zip->close();
-    @unlink(dpPrivate() . '/manifest.json');   // the release on the target is no longer known: the next one compares every file
-    return ['ok' => true, 'files' => $n];
-}
-
 function aList(): array
 {
     $out = [];
@@ -1903,13 +2418,22 @@ function aList(): array
     return ['ok' => true, 'files' => $out];
 }
 
-function aDownload(array $p): array
+function aDownload(array $p): never
 {
-    $folder = ($p['folder'] ?? 'backups') === 'packages' ? 'packages' : 'backups';
-    $f = dpPrivate($folder) . '/' . dpSafeName($p['file'] ?? '');
+    if (isset($p['job'])) {   // the archive of an export
+        $f = dpPrivate('work') . '/' . dpSafeName($p['job']) . '/' . (($p['file'] ?? '') === 'database.sql.gz' ? 'database.sql.gz' : 'export.zip');
+    } else {
+        $f = dpPrivate(($p['folder'] ?? 'backups') === 'packages' ? 'packages' : 'backups') . '/' . dpSafeName($p['file'] ?? '');
+    }
     if (!is_file($f)) {
         throw new RuntimeException('File not found: ' . ($p['file'] ?? ''));
     }
+    dpStream($f, $p);
+}
+
+/** A part of a file (offset, length), as it is. */
+function dpStream(string $f, array $p): never
+{
     $total = (int)filesize($f);
     $off = max(0, (int)($p['offset'] ?? 0));
     $len = max(1, min((int)($p['length'] ?? 4194304), 8388608));
@@ -1937,6 +2461,1704 @@ function aDelete(array $p): array
     $folder = ($p['folder'] ?? 'packages') === 'backups' ? 'backups' : 'packages';
     $f = dpPrivate($folder) . '/' . dpSafeName($p['file'] ?? '');
     return ['ok' => !is_file($f) || @unlink($f)];
+}
+
+// =====================================================================================================================
+//  Export of the target: its database and its files, never the agent nor what it keeps
+// =====================================================================================================================
+
+function dpSensitive(string $rel): bool
+{
+    static $re = null;
+    $re ??= '~' . implode('|', array_map(static fn (string $g): string => str_replace('~', '\~', substr(dpGlob($g), 1, -2)), DP_SENSITIVE)) . '~i';
+    if (preg_match('/\.env\.(example|sample|dist|template)$/i', $rel) === 1) {
+        return false;
+    }
+    return preg_match($re, $rel) === 1;
+}
+
+/** A settings file, under whatever name, that carries the password of the database. */
+function dpHoldsPassword(string $path): bool
+{
+    static $re = null;
+    if ($re === null) {
+        $re = [];
+        try {
+            $c = dpDbConfig();
+            $pass = (string)($c['pass'] ?? '');
+            if ($pass !== '') {
+                foreach (array_unique([$pass, addcslashes($pass, "'\\"), rawurlencode($pass)]) as $x) {
+                    $x = preg_quote($x, '~');
+                    $re[] = '~(?:pass|pwd)\w*[\'"\]]*\s*(?:=>|=|:|,)\s*[\'"]?' . $x . '[\'"]?\s*(?:[,;)}\]<\s]|$)~im';
+                    $re[] = '~[\'"]' . preg_quote((string)($c['user'] ?? ''), '~') . '[\'"]\s*,\s*[\'"]' . $x . '[\'"]~';
+                    $re[] = '~://[^\s/@]*:' . $x . '@~';
+                }
+            }
+        } catch (\Throwable) {
+        }
+    }
+    if ($re === [] || preg_match('/\.(php|inc|ini|json|ya?ml|xml|conf|cfg|txt|properties|toml|bak|old|save|dist|orig)$/i', $path) !== 1 || (int)@filesize($path) > 524288) {
+        return false;
+    }
+    $txt = (string)@file_get_contents($path);
+    foreach ($re as $r) {
+        if (preg_match($r, $txt) === 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** An archive left by a backup: exports of this app, and archives or dumps kept in a folder of backups. */
+function dpOldBackup(string $rel): bool
+{
+    return preg_match('#(^|/)(CIBLE_BACKUP_[^/]*|db-\d{8}-\d{6}-[^/]*\.sql\.gz|files-\d{8}-\d{6}-[^/]*\.zip)$#i', $rel) === 1
+        || preg_match('#(^|/)(backups?|sauvegardes?|dumps?)/(.*/)?[^/]+\.(zip|sql|gz|tgz|tar|bz2|xz|7z|rar|bak|dump)$#i', $rel) === 1;
+}
+
+/** Why a path stays out of an export ('' = it is exported). $rel of a folder ends with "/". */
+function dpExportOut(string $rel, array $exclude): string
+{
+    if (dpKept($rel, [])) {
+        return 'agent';
+    }
+    if (dpSensitive($rel)) {
+        return 'sensitive';
+    }
+    if (dpOldBackup($rel)) {
+        return 'backup';
+    }
+    foreach ($exclude as $g) {
+        if (trim((string)$g) !== '' && preg_match(dpGlob((string)$g), $rel) === 1) {
+            return 'excluded';
+        }
+    }
+    return '';
+}
+
+/**
+ * Everything under $from ('' = the project folder), folders before what they hold: [relative path, kind, reason].
+ * Kinds: f a file, d a folder that is empty or left out, x left out (reason). A link is never followed.
+ * @return Generator<array{0:string,1:string,2:string}>
+ */
+function dpWalk(string $from, callable $out): Generator
+{
+    $dir = DP_ROOT . ($from === '' ? '' : '/' . $from);
+    $names = @scandir($dir);
+    if ($names === false) {
+        yield [$from . '/', 'x', 'unreadable'];
+        return;
+    }
+    $n = 0;
+    foreach ($names as $name) {
+        if ($name === '.' || $name === '..') {
+            continue;
+        }
+        $n++;
+        $rel = ($from === '' ? '' : $from . '/') . $name;
+        $abs = $dir . '/' . $name;
+        if (dpIsLink($abs)) {
+            yield [$rel, 'x', 'link'];
+        } elseif (is_dir($abs)) {
+            $why = $out($rel . '/');
+            if ($why !== '') {
+                yield [$rel . '/', 'x', $why];
+            } else {
+                yield from dpWalk($rel, $out);
+            }
+        } else {
+            $why = str_ends_with($name, '.dp-tmp') ? 'excluded' : $out($rel);
+            yield $why === '' ? [$rel, 'f', ''] : [$rel, 'x', $why];
+        }
+    }
+    if ($n === 0 && $from !== '') {
+        yield [$from . '/', 'd', ''];
+    }
+}
+
+/** Seconds of work of one step of a job (shorter in the tests). */
+function dpUntil(): float
+{
+    return DP_START + (float)($GLOBALS['dp_seconds'] ?? WORK_SECONDS - 2);
+}
+
+/** Lines of JSON written to / read from a file of a job. */
+function dpAddLine($h, array $x): void
+{
+    if (fwrite($h, json_encode($x, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) . "\n") === false) {
+        throw new RuntimeException('Cannot write on the target: is the disk full?');
+    }
+}
+
+/** Goes on in a list from $s['at'], one call of $do per line, until the end (true) or the end of the step (false). */
+function dpEachLine(string $file, array &$s, callable $do): bool
+{
+    $h = fopen($file, 'rb');
+    fseek($h, (int)$s['at']);
+    try {
+        while (($l = fgets($h)) !== false) {
+            $x = json_decode($l, true);
+            if (is_array($x)) {
+                $do($x);
+            }
+            $s['at'] = ftell($h);
+            $s['n'] = ($s['n'] ?? 0) + 1;
+            if (microtime(true) > dpUntil()) {
+                return feof($h) || $s['at'] >= (int)filesize($file);
+            }
+        }
+        return true;
+    } finally {
+        fclose($h);
+    }
+}
+
+function dpLog(string $text): void
+{
+    @file_put_contents(dpPrivate() . '/operations.log', date('Y-m-d H:i:s') . '  ' . str_replace(["\r", "\n"], ' ', $text) . "\n", FILE_APPEND | LOCK_EX);
+}
+
+/**
+ * Export of the target. format: "sql" the database alone (.sql.gz), "zip" the database and the files with a manifest
+ * and checksums, "files" only the chosen paths (select), for the file manager. Nothing of the target is changed: the
+ * archive is made in the private folder, brought to the PC by the app, then removed.
+ */
+function aExport(array $p): array
+{
+    return dpJob('export', $p, static function (string $id) use ($p): array {
+        $format = in_array($p['format'] ?? '', ['sql', 'zip', 'files'], true) ? $p['format'] : 'zip';
+        $s = ['format' => $format, 'phase' => 'list', 'exclude' => array_values(array_map('strval', (array)($p['exclude'] ?? []))),
+            'select' => [], 'info' => array_intersect_key((array)($p['info'] ?? []), array_flip(['cible', 'project', 'cible_id', 'url', 'environment', 'manager_version'])),
+            'zip' => DpZip::state(), 'sums' => 0, 'files' => 0, 'bytes' => 0, 'out' => [], 'out_n' => [], 'failed' => []];
+        foreach ((array)($p['select'] ?? []) as $rel) {
+            $s['select'][] = dpFsPath((string)$rel)[0];
+        }
+        if ($format !== 'files' && ($p['db'] ?? true)) {
+            $s['dump'] = dpDumpState(dpPdo(), (string)dpDbConfig()['name']);
+            $s['phase'] = 'db';
+        } elseif ($format === 'sql') {
+            throw new RuntimeException('This target has no database.');
+        }
+        return $s;
+    }, static function (array &$s, bool $died): ?array {
+        $dir = dpJobDir($s['id']);
+        $sql = $dir . '/database.sql' . ($s['format'] === 'sql' ? '.gz' : '');
+        if ($s['phase'] === 'db') {
+            dpDumpStep(dpPdo(), $sql, $s['dump'], dpUntil());
+            $s['step'] = ['phase' => 'db', 'n' => $s['dump']['i'], 'total' => count($s['dump']['tables']), 'bytes' => $s['dump']['len']];
+            $s['progress'] = 'database: table ' . min($s['dump']['i'] + 1, count($s['dump']['tables'])) . ' / ' . count($s['dump']['tables']);
+            if (!$s['dump']['done']) {
+                return null;
+            }
+            if ($s['format'] === 'sql') {
+                dpLog('Export of the database (' . count($s['dump']['tables']) . ' tables, ' . array_sum($s['dump']['rows']) . ' rows)');
+                return ['file' => 'database.sql.gz', 'size' => (int)filesize($sql), 'sha256' => hash_file('sha256', $sql)] + dpExportCounts($s);
+            }
+            $s['phase'] = 'list';
+        }
+        if ($s['phase'] === 'list') {
+            $list = fopen($dir . '/files.lst', 'wb');
+            $total = $bytes = 0;
+            $s['out'] = $s['out_n'] = [];
+            $keep = static fn (string $rel): string => dpExportOut($rel, $s['exclude']);
+            $walk = (static function () use ($s, $keep): Generator {
+                foreach ($s['select'] === [] ? [''] : $s['select'] as $from) {
+                    if ($from !== '' && is_file(DP_ROOT . '/' . $from)) {
+                        $why = $keep($from);
+                        yield $why === '' ? [$from, 'f', ''] : [$from, 'x', $why];
+                    } else {
+                        yield from dpWalk($from, $keep);
+                    }
+                }
+            })();
+            foreach ($walk as [$rel, $kind, $why]) {
+                if ($kind === 'x') {
+                    $s['out_n'][$why] = ($s['out_n'][$why] ?? 0) + 1;
+                    if ($s['out_n'][$why] <= 200) {
+                        $s['out'][] = [$rel, $why];
+                    }
+                    if ($why !== 'excluded' || !str_ends_with($rel, '/')) {
+                        continue;
+                    }
+                    $kind = 'd';   // the folder of a cache stays, empty: the application expects it
+                }
+                dpAddLine($list, [$rel, $kind]);
+                if ($kind === 'f') {
+                    $total++;
+                    $bytes += (int)@filesize(DP_ROOT . '/' . $rel);
+                }
+            }
+            fclose($list);
+            $free = @disk_free_space($dir);
+            if ($free !== false && $free < $bytes * 0.6 + 20971520) {
+                throw new RuntimeException('Not enough space on the target to prepare the archive: ' . intdiv((int)$free, 1048576) . ' MB free for ' . intdiv($bytes, 1048576) . ' MB of files.');
+            }
+            $s += ['total' => $total, 'at' => 0, 'n' => 0];
+            $s['total_bytes'] = $bytes;
+            $s['phase'] = 'files';
+        }
+        $prefix = $s['format'] === 'zip' ? 'files/' : '';
+        $sums = fopen($dir . '/checksums.txt', 'c+b');
+        ftruncate($sums, (int)$s['sums']);
+        fseek($sums, (int)$s['sums']);
+        $zip = new DpZip($dir . '/export.zip', $s['zip']);
+        try {
+            if ($s['phase'] === 'files') {
+                $end = dpEachLine($dir . '/files.lst', $s, static function (array $x) use (&$s, $zip, $sums, $prefix): void {
+                    [$rel, $kind] = $x;
+                    if ($kind === 'd') {
+                        $zip->addFolder($prefix . $rel);
+                        return;
+                    }
+                    if (dpHoldsPassword(DP_ROOT . '/' . $rel)) {
+                        $s['out_n']['sensitive'] = ($s['out_n']['sensitive'] ?? 0) + 1;
+                        $s['out'][] = [$rel, 'sensitive'];
+                        return;
+                    }
+                    try {
+                        $r = $zip->addFile($prefix . $rel, DP_ROOT . '/' . $rel);
+                    } catch (DpUnreadable) {
+                        $s['failed'][] = $rel;
+                        return;
+                    }
+                    fwrite($sums, $r['sha256'] . '  ' . $prefix . $rel . "\n");
+                    $s['files']++;
+                    $s['bytes'] += $r['size'];
+                });
+                fflush($sums);
+                $s['sums'] = ftell($sums);
+                $s['step'] = ['phase' => 'files', 'n' => $s['n'], 'total' => $s['total'], 'bytes' => $s['bytes'], 'total_bytes' => $s['total_bytes']];
+                $s['progress'] = 'files: ' . $s['files'] . ' / ' . $s['total'];
+                if (!$end) {
+                    return null;
+                }
+                $s['phase'] = 'end';
+                if (microtime(true) > dpUntil()) {
+                    return null;
+                }
+            }
+            if ($s['format'] === 'zip') {
+                dpExportEnd($s, $dir, $zip, $sums);
+            }
+            $zip->close(true);
+        } finally {
+            $zip->close();
+            fclose($sums);
+        }
+        $f = $dir . '/export.zip';
+        dpLog('Export of the ' . ($s['format'] === 'zip' ? 'database and the files' : 'chosen files') . ' (' . $s['files'] . ' files, ' . filesize($f) . ' bytes)');
+        return ['file' => 'export.zip', 'size' => (int)filesize($f), 'sha256' => hash_file('sha256', $f)] + dpExportCounts($s);
+    });
+}
+
+function dpExportCounts(array $s): array
+{
+    $d = $s['dump'] ?? null;
+    return ['format' => $s['format'], 'tables' => $d === null ? null : count($d['tables']), 'rows' => $d === null ? null : array_sum($d['rows']), 'objects' => $d['objects'] ?? null,
+        'files' => $s['format'] === 'sql' ? null : $s['files'], 'bytes' => $s['bytes'], 'excluded' => $s['out'], 'excluded_count' => (object)$s['out_n'],
+        'failed' => $s['failed'], 'warnings_db' => $d['warnings'] ?? [], 'snapshot' => $d === null || $d['steps'] === 1];
+}
+
+/** The last entries of the archive: the database, what describes it, the checksums. Never a password nor a user name. */
+function dpExportEnd(array &$s, string $dir, DpZip $zip, $sums): void
+{
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE;
+    $db = null;
+    if (isset($s['dump'])) {
+        $r = $zip->addFile('database/database.sql', $dir . '/database.sql');
+        fwrite($sums, $r['sha256'] . "  database/database.sql\n");
+        $pdo = dpPdo();
+        $v = (string)$pdo->query('SELECT VERSION()')->fetchColumn();
+        $set = $pdo->query('SELECT DEFAULT_CHARACTER_SET_NAME c, DEFAULT_COLLATION_NAME l FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = DATABASE()')->fetch() ?: [];
+        $db = ['engine' => stripos($v, 'mariadb') !== false ? 'MariaDB' : 'MySQL', 'version' => $v, 'name' => $s['dump']['db'],
+            'charset' => $set['c'] ?? '', 'collation' => $set['l'] ?? ''];
+        $info = json_encode($db + ['tables' => array_map(static fn ($t, $n): array => ['name' => (string)$t, 'rows' => $n], array_keys($s['dump']['rows']), $s['dump']['rows']),
+            'objects' => $s['dump']['objects'], 'size' => $r['size'], 'single_snapshot' => $s['dump']['steps'] === 1, 'not_exported' => $s['dump']['warnings']], $flags);
+        $zip->addText('database/database_info.json', $info);
+        fwrite($sums, hash('sha256', $info) . "  database/database_info.json\n");
+    }
+    $m = dpLastManifest();
+    $manifest = [
+        'format' => 'cible-backup', 'format_version' => 1,
+        'cible' => ['id' => (string)($s['info']['cible_id'] ?? ''), 'name' => (string)($s['info']['cible'] ?? ''), 'project' => (string)($s['info']['project'] ?? '')],
+        'source' => ['environment' => (string)($s['info']['environment'] ?? ''), 'url' => (string)($s['info']['url'] ?? ''), 'php' => PHP_VERSION, 'os' => PHP_OS_FAMILY],
+        'exported_at' => date('c'), 'app_version' => $m === null ? null : (string)($m['label'] ?? ''), 'manager_version' => (string)($s['info']['manager_version'] ?? ''), 'agent_version' => AGENT_VERSION,
+        'database' => $db === null ? null : $db + ['tables' => count($s['dump']['tables']), 'rows' => array_sum($s['dump']['rows'])],
+        'files' => ['count' => $s['files'], 'bytes' => $s['bytes']],
+        'excluded' => ['count' => (object)$s['out_n'], 'paths' => array_map(static fn (array $x): array => ['path' => $x[0], 'reason' => $x[1]], $s['out'])],
+        'unreadable' => $s['failed'],
+        'archive_size' => 1000000000000000,   // replaced below by the real size, padded to the same length
+    ];
+    $text = (string)json_encode($manifest, $flags);
+    fflush($sums);
+    $size = $zip->finalSize(['manifest.json' => strlen($text), 'checksums.txt' => ftell($sums) + 64 + strlen("  manifest.json\n")]);
+    $text = str_replace('1000000000000000', str_pad((string)$size, 16, ' ', STR_PAD_LEFT), $text);
+    $zip->addText('manifest.json', $text);
+    fwrite($sums, hash('sha256', $text) . "  manifest.json\n");
+    fflush($sums);
+    $zip->addText('checksums.txt', (string)file_get_contents($dir . '/checksums.txt'));
+}
+
+/**
+ * Backup kept on the target (its private folder): the database (db-….sql.gz) and the files a release may touch
+ * (files-….zip); all: every file, for a clone. The 6 latest of each kind are kept.
+ */
+function aBackup(array $p): array
+{
+    return dpJob('backup', $p, static function (string $id) use ($p): array {
+        $s = ['phase' => 'files', 'files' => (bool)($p['files'] ?? true), 'all' => (bool)($p['all'] ?? false), 'made' => [], 'zip' => DpZip::state(), 'at' => 0, 'n' => 0,
+            'keep' => (array)($p['keep'] ?? (dpLastManifest()['keep'] ?? [])), 'name' => date('Ymd-His') . '-' . bin2hex(random_bytes(8))];
+        if ($p['db'] ?? true) {
+            $s['dump'] = dpDumpState(dpPdo(), (string)dpDbConfig()['name']);
+            $s['phase'] = 'db';
+        }
+        return $s;
+    }, static function (array &$s, bool $died): ?array {
+        $to = dpPrivate('backups');
+        if ($s['phase'] === 'db') {
+            $f = 'db-' . $s['name'] . '.sql.gz';
+            dpDumpStep(dpPdo(), $to . '/' . $f, $s['dump'], dpUntil());
+            $s['progress'] = 'database: table ' . min($s['dump']['i'] + 1, count($s['dump']['tables'])) . ' / ' . count($s['dump']['tables']);
+            $s['step'] = ['phase' => 'db', 'n' => $s['dump']['i'], 'total' => count($s['dump']['tables'])];
+            if (!$s['dump']['done']) {
+                return null;
+            }
+            $s['made'] = [$f];
+            $s['phase'] = 'files';
+        }
+        if ($s['files']) {
+            $f = 'files-' . $s['name'] . '.zip';
+            $list = dpJobDir($s['id']) . '/files.lst';
+            if (!isset($s['total'])) {
+                $h = fopen($list, 'wb');
+                $s['total'] = 0;
+                // kept files are never touched by a release: not backed up — but in a clone
+                foreach (dpWalk('', static fn (string $rel): string => dpKept($rel, $s['all'] ? [] : $s['keep']) ? 'kept' : '') as [$rel, $kind]) {
+                    if ($kind === 'f') {
+                        dpAddLine($h, [$rel]);
+                        $s['total']++;
+                    }
+                }
+                fclose($h);
+            }
+            $zip = new DpZip($to . '/' . $f, $s['zip']);
+            $end = dpEachLine($list, $s, static function (array $x) use (&$s, $zip): void {
+                try {
+                    $zip->addFile($x[0], DP_ROOT . '/' . $x[0]);
+                } catch (DpUnreadable) {
+                    $s['failed'][] = $x[0];
+                }
+            });
+            $zip->close($end);
+            $s['progress'] = 'files: ' . $s['n'] . ' / ' . $s['total'];
+            $s['step'] = ['phase' => 'files', 'n' => $s['n'], 'total' => $s['total']];
+            if (!$end) {
+                return null;
+            }
+            $s['made'][] = $f;
+        }
+        dpPruneBackups();
+        dpLog('Backup kept on the target: ' . implode(', ', $s['made']));
+        return ['files' => $s['made'], 'sizes' => array_map(static fn (string $n): int => (int)@filesize($to . '/' . $n), $s['made']), 'failed' => $s['failed'] ?? []];
+    });
+}
+
+function dpPruneBackups(): void
+{
+    foreach (['db-*.sql.gz', 'files-*.zip'] as $g) {
+        $all = glob(dpPrivate('backups') . '/' . $g) ?: [];
+        rsort($all);
+        foreach (array_slice($all, 6) as $old) {
+            @unlink($old);
+        }
+    }
+}
+
+/** Loads a .sql / .sql.gz from packages/ or backups/ into the whole database. replace: everything in it is dropped first. */
+function aImportDb(array $p): array
+{
+    return dpJob('import_db', $p, static function (string $id) use ($p): array {
+        $folder = ($p['folder'] ?? 'packages') === 'backups' ? 'backups' : 'packages';
+        $src = dpPrivate($folder) . '/' . dpSafeName($p['file'] ?? '');
+        if (!is_file($src)) {
+            throw new RuntimeException('File not found on the target: ' . ($p['file'] ?? ''));
+        }
+        $tables = dpTables(dpPdo());
+        if ($tables !== [] && !($p['replace'] ?? false)) {
+            throw new RuntimeException('The target database is not empty (' . count($tables) . ' tables).');
+        }
+        dpPlainSql($src, dpJobDir($id) . '/import.sql');   // read whole before anything is dropped
+        return ['load' => null, 'tries' => 0];
+    }, static function (array &$s, bool $died): ?array {
+        $f = dpJobDir($s['id']) . '/import.sql';
+        dpReload(dpPdo(), $f, $s, $died, static fn () => dpDropAll(dpPdo()));
+        $s['progress'] = $s['load']['progress'] . ' %';
+        $s['step'] = ['phase' => 'load', 'n' => $s['load']['progress'], 'total' => 100];
+        if (!$s['load']['done']) {
+            return null;
+        }
+        @unlink($f);
+        return ['statements' => $s['load']['statements'], 'tables' => count(dpTables(dpPdo())), 'skipped' => $s['load']['skipped']];
+    });
+}
+
+/** One step of a load; from the beginning again ($drop, then the file) when a step before it never ended. */
+function dpReload(PDO $pdo, string $file, array &$s, bool $died, callable $drop): void
+{
+    if ($s['load'] === null || $died) {
+        if (++$s['tries'] > 3) {
+            throw new RuntimeException('The load was stopped by the server three times.');
+        }
+        $s['load'] = dpLoadState($file);
+        $drop();
+    }
+    dpLoadStep($pdo, $file, $s['load'], dpUntil());
+}
+
+// =====================================================================================================================
+//  Restoration: the archive is checked whole and compared with the target (restore_check, nothing changed), then, once
+//  confirmed in the app, applied (restore_run): recovery point, database, files, checks. Any error puts the recovery
+//  point back. Nothing imported is ever executed.
+// =====================================================================================================================
+
+/** Why the name of an entry is refused ('' = accepted). */
+function dpBadEntry(string $n): string
+{
+    if (dpSafePath($n) === null || str_contains($n, '\\') || str_contains($n, '//') || preg_match('#(^|/)\.(/|$)#', $n) === 1) {
+        return 'path';
+    }
+    if (preg_match('/[\x00-\x1F\x7F]/', $n) === 1 || strlen($n) > 1000 || !mb_check_encoding($n, 'UTF-8')) {
+        return 'name';
+    }
+    // Windows: "file.php:stream", reserved names, a final dot or space (another name for the same file)
+    if (PHP_OS_FAMILY === 'Windows' && preg_match('#[:*?"<>|]|[. ](/|$)|(^|/)(con|prn|aux|nul|com\d|lpt\d)(\.[^/]*)?(/|$)#i', $n) === 1) {
+        return 'name';
+    }
+    return '';
+}
+
+/**
+ * What a statement of an imported file does: [kind, object, on]. Only what an export writes is accepted: anything that
+ * reads or changes something else (other databases, accounts, files of the server, existing rows) is refused.
+ */
+function dpClassify(string $q, string $db): array
+{
+    if (dpLoadSkip($q)) {
+        return ['skip', '', ''];
+    }
+    $h = substr($q, 0, 30000);
+    $h = (string)preg_replace(['~/\*(?!!).*?\*/~s', '~/\*!\d*~', '~\*/~'], ' ', $h);
+    $h = trim((string)preg_replace('/\s+/', ' ', dpNoDefiner($h)));
+    $one = '(?:`(?:[^`]|``)+`|[\w$]+)';
+    $obj = '(' . $one . ')(?: ?\. ?(' . $one . '))?';
+    $name = static function (array $m, int $i) use ($db): string {
+        $clean = static fn (string $x): string => str_replace('``', '`', trim($x, '`'));
+        if (($m[$i + 1] ?? '') !== '') {
+            if (strcasecmp($clean($m[$i]), $db) !== 0) {
+                throw new DpRefused('other_database');
+            }
+            return $clean($m[$i + 1]);
+        }
+        return $clean($m[$i]);
+    };
+    return match (true) {
+        preg_match('/^(?:INSERT|REPLACE)(?: (?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE))* INTO ' . $obj . ' ?(?:\([^)]*\) ?)?(?:VALUES?\b|SET\b)/iu', $h, $m) === 1
+            || preg_match('/^(?:INSERT|REPLACE)(?: (?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE))* INTO ' . $obj . ' ?(?:\([^)]*\) ?)?(?:VALUES?\b|SET\b)/i', $h, $m) === 1 => ['rows', $name($m, 1), ''],
+        preg_match('/^SET\b/i', $h) === 1 => ['set', '', ''],
+        preg_match('/^CREATE (?:OR REPLACE )?TABLE (?:IF NOT EXISTS )?' . $obj . ' ?(LIKE|AS|SELECT)?/i', $h, $m) === 1 && ($m[3] ?? '') === ''
+            && preg_match('/\)[^()\'"`]*\bSELECT\b[^()\'"`]*$/i', substr($h, -400)) !== 1 => ['table', $name($m, 1), ''],
+        preg_match('/^CREATE (?:OR REPLACE )?(?:ALGORITHM ?= ?\w+ )?(?:SQL SECURITY \w+ )?VIEW (?:IF NOT EXISTS )?' . $obj . '/i', $h, $m) === 1 => ['view', $name($m, 1), ''],
+        preg_match('/^CREATE (?:OR REPLACE )?TRIGGER (?:IF NOT EXISTS )?' . $obj . ' (?:BEFORE|AFTER) \w+ ON ' . $obj . '/i', $h, $m) === 1 => ['trigger', $name($m, 1), $name($m, 3)],
+        preg_match('/^CREATE (?:OR REPLACE )?(?:AGGREGATE )?(PROCEDURE|FUNCTION|EVENT) (?:IF NOT EXISTS )?' . $obj . '/i', $h, $m) === 1 && preg_match('/\bSONAME\b/i', $h) !== 1
+            => [strtolower($m[1]), $name($m, 2), ''],
+        preg_match('/^DROP (TABLE|VIEW|TRIGGER|PROCEDURE|FUNCTION|EVENT) (?:IF EXISTS )?' . $obj . ' ?$/i', $h, $m) === 1 => ['drop', $name($m, 2), strtolower($m[1])],
+        preg_match('/^ALTER TABLE (?:ONLY )?' . $obj . ' (?!RENAME|EXCHANGE|DISCARD|IMPORT|DROP)/i', $h, $m) === 1 => ['alter', $name($m, 1), ''],
+        preg_match('/^CREATE (?:UNIQUE |FULLTEXT |SPATIAL )?INDEX (?:IF NOT EXISTS )?' . $one . ' (?:USING \w+ )?ON ' . $obj . '/i', $h, $m) === 1 => ['alter', $name($m, 1), ''],
+        default => throw new DpRefused(preg_match('/^(?:INSERT|REPLACE)/i', $h) === 1 ? 'insert_select' : 'statement'),
+    };
+}
+
+/** A statement a restoration does not run (code in the message). */
+final class DpRefused extends RuntimeException
+{
+}
+
+/** Reads the whole .sql without running anything: its tables, views…, and what is refused. */
+function dpScanStep(string $file, array &$s, string $db, float $until): void
+{
+    $r = new SqlReader($file, (int)$s['offset'], (string)$s['delim']);
+    do {
+        $q = $r->next();
+        if ($q === null) {
+            $s['done'] = true;
+            break;
+        }
+        $s['longest'] = max($s['longest'], strlen($q));
+        try {
+            [$kind, $name, $on] = dpClassify($q, $db);
+            if ($kind === 'table') {
+                $s['tables'][$name] = dpNoDefiner(trim((string)preg_replace('~^/\*!\d*|\*/$~', '', $q)));
+                preg_match_all('/\bCOLLATE\s*=?\s*(\w+)/i', $q, $m);
+                foreach ($m[1] as $c) {
+                    $s['collations'][strtolower($c)] = true;
+                }
+            } elseif (in_array($kind, ['view', 'trigger', 'procedure', 'function', 'event'], true)) {
+                $s['objects'][$kind][$name] = true;
+                if ($kind === 'trigger') {
+                    $s['needs'][$on] = true;
+                }
+            } elseif ($kind === 'drop') {
+                $s['drops'][$on . ' ' . $name] = [$on, $name];
+            } elseif ($kind === 'rows' || $kind === 'alter') {
+                $s['needs'][$name] = true;
+                if ($kind === 'alter') {
+                    $s['altered'][$name] = true;
+                } else {
+                    $s['with_rows'][$name] = true;
+                }
+            }
+        } catch (DpRefused $e) {
+            $s['refused_count']++;
+            if (count($s['refused']) < 20) {
+                $s['refused'][] = [$e->getMessage(), mb_substr(preg_replace('/\s+/', ' ', mb_scrub(substr($q, 0, 600))) ?? '', 0, 160)];
+            }
+        }
+        $s['offset'] = $r->position();
+        $s['delim'] = $r->delimiter();
+    } while (microtime(true) < $until);
+}
+
+/** The entries of an exported ZIP and what is wrong with it: [entries, manifest, info of the database, problems]. */
+function dpOpenBackup(string $file): array
+{
+    $bad = [];
+    $add = static function (string $code, string $item = '') use (&$bad): void {
+        $bad[$code] ??= ['code' => $code, 'items' => [], 'count' => 0];
+        $bad[$code]['count']++;
+        if ($item !== '' && count($bad[$code]['items']) < 50) {
+            $bad[$code]['items'][] = $item;
+        }
+    };
+    $zip = new ZipArchive();
+    $r = $zip->open($file, ZipArchive::CHECKCONS);
+    if ($r !== true && $zip->open($file) !== true) {
+        $add('unreadable');
+        return [null, [], null, null, $bad];
+    }
+    if ($zip->numFiles > 500000) {
+        $add('too_many');
+        return [$zip, [], null, null, $bad];
+    }
+    $entries = [];
+    $seen = [];
+    $total = 0;
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $st = $zip->statIndex($i);
+        $n = (string)($st['name'] ?? '');
+        $why = dpBadEntry($n);
+        if ($why !== '') {
+            $add('unsafe_' . $why, mb_scrub(mb_substr(mb_scrub($n), 0, 200)));
+            continue;
+        }
+        $os = $attr = 0;
+        if ($zip->getExternalAttributesIndex($i, $os, $attr) && $os === ZipArchive::OPSYS_UNIX && (($attr >> 16) & 0xF000) === 0xA000) {
+            $add('link', $n);
+            continue;
+        }
+        if (($st['encryption_method'] ?? 0) !== 0) {
+            $add('encrypted', $n);
+            continue;
+        }
+        $k = PHP_OS_FAMILY === 'Windows' ? mb_strtolower($n) : $n;
+        if (isset($seen[$k])) {
+            $add('duplicate', $n);
+            continue;
+        }
+        $seen[$k] = true;
+        // a tiny entry that opens into gigabytes
+        if ($st['size'] > 104857600 && $st['size'] > 900 * max(1, $st['comp_size'])) {
+            $add('bomb', $n);
+        }
+        $total += (int)$st['size'];
+        $entries[$n] = (int)$st['size'];
+    }
+    $free = @disk_free_space(dpPrivate());
+    if ($free !== false && $total * 1.1 + 20971520 > $free) {
+        $add('disk', intdiv($total, 1048576) . ' MB / ' . intdiv((int)$free, 1048576) . ' MB');
+    }
+    $json = static function (string $n) use ($zip, $entries): ?array {
+        $j = isset($entries[$n]) && $entries[$n] < 33554432 ? json_decode((string)$zip->getFromName($n), true) : null;
+        return is_array($j) ? $j : null;
+    };
+    $m = $json('manifest.json');
+    if ($m === null || ($m['format'] ?? '') !== 'cible-backup') {
+        $add('no_manifest');
+        return [$zip, $entries, null, null, $bad];
+    }
+    if ((int)($m['format_version'] ?? 0) !== 1) {
+        $add('version', (string)($m['format_version'] ?? '?'));
+    }
+    if (isset($m['archive_size']) && (int)$m['archive_size'] !== (int)filesize($file)) {
+        $add('size', $m['archive_size'] . ' / ' . filesize($file));
+    }
+    $info = null;
+    if (($m['database'] ?? null) !== null) {
+        $info = $json('database/database_info.json');
+        if (!isset($entries['database/database.sql']) || $info === null) {
+            $add('missing', isset($entries['database/database.sql']) ? 'database/database_info.json' : 'database/database.sql');
+        }
+    }
+    if (!isset($entries['checksums.txt'])) {
+        $add('missing', 'checksums.txt');
+        return [$zip, $entries, $m, $info, $bad];
+    }
+    $sums = [];
+    foreach (preg_split('/\r?\n/', (string)$zip->getFromName('checksums.txt')) ?: [] as $l) {
+        if (preg_match('/^([0-9a-f]{64}) [ *](.+)$/', $l, $x) === 1) {
+            $sums[$x[2]] = $x[1];
+        }
+    }
+    foreach ($sums as $n => $_) {
+        if (!isset($entries[$n])) {
+            $add('missing', (string)$n);
+        }
+    }
+    foreach ($entries as $n => $size) {
+        $n = (string)$n;
+        $known = in_array($n, ['manifest.json', 'checksums.txt', 'database/database.sql', 'database/database_info.json'], true) || str_starts_with($n, 'files/');
+        if (!$known || (!str_ends_with($n, '/') && $n !== 'checksums.txt' && !isset($sums[$n]))) {
+            $add('unexpected', $n);
+        }
+    }
+    return [$zip, $entries, $m, $info, $bad, $sums];
+}
+
+/** Reads an entry to the end, never more than its announced size: its SHA-256. $to: also written there. */
+function dpReadEntry(ZipArchive $zip, string $name, int $size, $to = null): string
+{
+    $in = $zip->getStream($name);
+    if ($in === false) {
+        throw new RuntimeException('Unreadable entry: ' . $name);
+    }
+    $h = hash_init('sha256');
+    $n = 0;
+    try {
+        while (!feof($in)) {
+            $b = @fread($in, 1048576);
+            if ($b === false || ($n += strlen($b)) > $size) {
+                break;
+            }
+            hash_update($h, $b);
+            if ($to !== null && fwrite($to, $b) !== strlen($b)) {
+                throw new RuntimeException('Cannot write on the target: is the disk full?');
+            }
+        }
+    } finally {
+        fclose($in);
+    }
+    return $n === $size ? hash_final($h) : '';
+}
+
+/** The place of a file under the project folder; null when a link on the way leads elsewhere, or a file is where a folder is expected. */
+function dpPlaceOf(string $rel): ?string
+{
+    $root = str_replace('\\', '/', (string)realpath(DP_ROOT));
+    $d = DP_ROOT . '/' . $rel;
+    if (is_dir($d) || realpath($d) !== false && dpIsLink($d) || is_link($d)) {
+        return null;
+    }
+    while (($up = dirname($d)) !== $d) {
+        $d = $up;
+        if (($real = realpath($d)) !== false || is_link($d)) {   // realpath: the only one that always sees a junction
+            $real = str_replace('\\', '/', (string)$real);
+            return !is_file($d) && ($real === $root || str_starts_with($real, rtrim($root, '/') . '/')) ? DP_ROOT . '/' . $rel : null;
+        }
+    }
+    return null;
+}
+
+/**
+ * Checks a backup and compares it with the target; changes nothing. file: an uploaded .zip or .sql(.gz) in packages/,
+ * or (folder: backups) a db-….sql.gz and/or files (files-….zip) kept on the target.
+ */
+function aRestoreCheck(array $p): array
+{
+    return dpJob('restore_check', $p, static function (string $id) use ($p): array {
+        $folder = ($p['folder'] ?? 'packages') === 'backups' ? 'backups' : 'packages';
+        $s = ['folder' => $folder, 'db_file' => '', 'zip_file' => '', 'own' => false, 'phase' => 'open', 'at' => 0, 'n' => 0, 'count' => ['new' => 0, 'same' => 0, 'different' => 0, 'protected' => 0, 'blocked' => 0],
+            'list' => [], 'problems' => [], 'warnings' => [], 'scan' => null];
+        foreach (['file', 'files'] as $k) {
+            $n = (string)($p[$k] ?? '');
+            if ($n === '') {
+                continue;
+            }
+            $f = dpPrivate($folder) . '/' . dpSafeName($n);
+            if (!is_file($f)) {
+                throw new RuntimeException('File not found on the target: ' . $n);
+            }
+            if (preg_match('/\.sql(\.gz)?$/i', $n) === 1) {
+                $s['db_file'] = $n;
+            } elseif (preg_match('/\.zip$/i', $n) === 1) {
+                $s['zip_file'] = $n;
+                $s['own'] = $folder === 'packages';   // exported by the app: manifest and checksums expected
+            } else {
+                throw new RuntimeException('Neither a .sql nor a .zip: ' . $n);
+            }
+        }
+        if ($s['db_file'] . $s['zip_file'] === '') {
+            throw new RuntimeException('No backup chosen.');
+        }
+        return $s;
+    }, static function (array &$s, bool $died): ?array {
+        $dir = dpJobDir($s['id']);
+        if ($s['phase'] === 'open') {
+            $list = fopen($dir . '/entries.lst', 'wb');
+            $total = 0;
+            if ($s['zip_file'] !== '' && $s['own']) {
+                $open = dpOpenBackup(dpPrivate($s['folder']) . '/' . $s['zip_file']);
+                [, $entries, $s['manifest'], $s['info'], $bad] = $open;
+                $s['problems'] = array_values($bad);
+                if ($bad === []) {
+                    foreach ($entries as $n => $size) {
+                        $n = (string)$n;
+                        if ($n !== 'checksums.txt') {
+                            dpAddLine($list, [$n, $size, str_ends_with($n, '/') ? '' : ($open[5][$n] ?? '')]);
+                            $total++;
+                        }
+                    }
+                }
+            } elseif ($s['zip_file'] !== '') {   // a files backup of this target, made by its agent
+                $zip = new ZipArchive();
+                if ($zip->open(dpPrivate($s['folder']) . '/' . $s['zip_file']) !== true) {
+                    throw new RuntimeException('Unreadable files backup: ' . $s['zip_file']);
+                }
+                for ($i = 0; $i < $zip->numFiles; $i++) {
+                    $st = $zip->statIndex($i);
+                    if (dpBadEntry((string)$st['name']) === '' && !str_ends_with((string)$st['name'], '/')) {
+                        dpAddLine($list, [(string)$st['name'], (int)$st['size'], '']);
+                        $total++;
+                    }
+                }
+            }
+            fclose($list);
+            $s['total'] = $total;
+            file_put_contents($dir . '/plan.lst', '');
+            $s['plan'] = 0;
+            $s['phase'] = $s['problems'] === [] ? 'verify' : 'end';
+        }
+        if ($s['phase'] === 'verify') {
+            $plan = fopen($dir . '/plan.lst', 'c+b');
+            ftruncate($plan, (int)$s['plan']);
+            fseek($plan, (int)$s['plan']);
+            $zip = new ZipArchive();
+            if ($s['zip_file'] !== '' && $zip->open(dpPrivate($s['folder']) . '/' . $s['zip_file']) !== true) {
+                throw new RuntimeException('Unreadable archive.');
+            }
+            $damaged = [];
+            $end = dpEachLine($dir . '/entries.lst', $s, static function (array $x) use (&$s, $zip, $dir, $plan, &$damaged): void {
+                dpCheckEntry($zip, $x, $s, $dir, $plan, $damaged);
+            });
+            if ($damaged !== []) {
+                $s['damaged'] = array_merge($s['damaged'] ?? [], $damaged);
+            }
+            fflush($plan);
+            $s['plan'] = ftell($plan);
+            fclose($plan);
+            $s['progress'] = 'check: ' . $s['n'] . ' / ' . $s['total'];
+            $s['step'] = ['phase' => 'verify', 'n' => $s['n'], 'total' => $s['total']];
+            if (!$end) {
+                return null;
+            }
+            if (($s['damaged'] ?? []) !== []) {
+                $s['problems'][] = ['code' => 'damaged', 'items' => array_slice($s['damaged'], 0, 50), 'count' => count($s['damaged'])];
+            }
+            if ($s['db_file'] !== '') {
+                dpPlainSql(dpPrivate($s['folder']) . '/' . $s['db_file'], $dir . '/database.sql');
+            }
+            $s['phase'] = $s['problems'] === [] && is_file($dir . '/database.sql') ? 'scan' : 'end';
+        }
+        if ($s['phase'] === 'scan') {
+            $f = $dir . '/database.sql';
+            $s['scan'] ??= ['offset' => 0, 'delim' => ';', 'size' => (int)filesize($f), 'longest' => 0, 'tables' => [], 'objects' => [], 'collations' => [], 'needs' => [], 'drops' => [], 'altered' => [],
+                'with_rows' => [], 'refused' => [], 'refused_count' => 0, 'done' => false];
+            dpScanStep($f, $s['scan'], (string)dpDbConfig()['name'], dpUntil());
+            $s['step'] = ['phase' => 'scan', 'n' => (int)round(100 * $s['scan']['offset'] / max(1, $s['scan']['size'])), 'total' => 100];
+            $s['progress'] = 'SQL: ' . $s['step']['n'] . ' %';
+            if (!$s['scan']['done']) {
+                return null;
+            }
+            $s['db'] = dpCompareBackup($s);
+        }
+        $s['phase'] = 'end';
+        $m = $s['manifest'] ?? null;
+        if ($s['count']['blocked'] > 0) {
+            $s['problems'][] = ['code' => 'blocked', 'items' => array_column(array_filter($s['list'], static fn (array $x): bool => $x[1] === 'blocked'), 0), 'count' => $s['count']['blocked']];
+        }
+        return ['valid' => $s['problems'] === [], 'problems' => $s['problems'], 'warnings' => $s['warnings'],
+            'manifest' => $m === null ? null : array_diff_key($m, ['excluded' => 1]) + ['excluded_count' => $m['excluded']['count'] ?? null, 'excluded' => array_slice((array)($m['excluded']['paths'] ?? []), 0, 300)],
+            'has_db' => $s['scan'] !== null, 'has_files' => $s['zip_file'] !== '', 'db' => $s['db'] ?? null,
+            'files' => ['count' => $s['count'], 'list' => $s['list']], 'root' => DP_ROOT];
+    });
+}
+
+/** One entry of the archive: its checksum, and the file of the target it would write. */
+function dpCheckEntry(ZipArchive $zip, array $x, array &$s, string $dir, $plan, array &$damaged): void
+{
+    [$n, $size, $sum] = $x;
+    if (str_ends_with($n, '/')) {
+        return;
+    }
+    $to = null;
+    if ($n === 'database/database.sql') {
+        $to = fopen($dir . '/database.sql', 'wb');
+    }
+    $sha = dpReadEntry($zip, $n, (int)$size, $to);
+    if ($to !== null) {
+        fclose($to);
+    }
+    if ($sha === '' || ($s['own'] && !hash_equals($sum, $sha))) {
+        $damaged[] = $n;
+        return;
+    }
+    if ($s['own'] && !str_starts_with($n, 'files/')) {
+        return;
+    }
+    $rel = $s['own'] ? substr($n, 6) : $n;
+    $now = null;
+    if (dpKept($rel, []) || dpSensitive($rel)) {
+        $state = 'protected';
+    } elseif (($f = dpPlaceOf($rel)) === null) {
+        $state = 'blocked';
+    } elseif (!is_file($f)) {
+        $state = 'new';
+    } else {
+        $now = [(int)filesize($f), (int)filemtime($f)];
+        $state = $now[0] === (int)$size && hash_file('sha256', $f) === $sha ? 'same' : 'different';
+        if ($state === 'different' && dpHoldsPassword($f)) {
+            $state = 'protected';
+        }
+    }
+    $s['count'][$state]++;
+    if ($state !== 'same') {
+        $k = $state . '_listed';
+        $s[$k] = ($s[$k] ?? 0) + 1;
+        if ($s[$k] <= 500) {
+            $s['list'][] = [$rel, $state, (int)$size, $now[0] ?? null, $now === null ? null : date('Y-m-d H:i:s', $now[1])];
+        }
+    }
+    dpAddLine($plan, [$rel, $n, $sha, (int)$size, $state]);
+}
+
+/** The database of a backup against the one of the target: tables made, replaced, untouched; structures; compatibility. */
+function dpCompareBackup(array &$s): array
+{
+    $c = $s['scan'];
+    $pdo = dpPdo();
+    $problem = static function (string $code, array $items) use (&$s): void {
+        if ($items !== []) {
+            $s['problems'][] = ['code' => $code, 'items' => array_slice(array_values($items), 0, 50), 'count' => count($items)];
+        }
+    };
+    if ($c['refused_count'] > 0) {
+        $s['problems'][] = ['code' => 'sql_refused', 'items' => array_map(static fn (array $x): string => $x[1], $c['refused']), 'count' => $c['refused_count']];
+    }
+    $here = array_map('strval', array_keys($c['tables']));
+    $views = array_map('strval', array_keys($c['objects']['view'] ?? []));
+    if ($here === [] && $c['refused_count'] === 0) {
+        $problem('no_table', ['CREATE TABLE']);
+    }
+    $problem('rows_without_table', array_diff(array_map('strval', array_keys($c['needs'])), $here, $views));
+    $drops = [];
+    foreach ($c['drops'] as [$kind, $n]) {
+        if (!in_array($n, [...$here, ...$views], true) && !isset($c['objects'][$kind][$n])) {
+            $drops[] = $kind . ' ' . $n;
+        }
+    }
+    $problem('drops_other', $drops);
+    $known = array_map('strtolower', array_map('strval', $pdo->query('SELECT COLLATION_NAME FROM information_schema.COLLATIONS')->fetchAll(PDO::FETCH_COLUMN)));
+    $problem('collation', array_diff(array_keys($c['collations']), $known));
+    $packet = (int)$pdo->query('SELECT @@max_allowed_packet')->fetchColumn();
+    if ($c['longest'] + 1024 > $packet) {
+        $problem('packet', [intdiv($c['longest'], 1048576) . ' MB / ' . intdiv($packet, 1048576) . ' MB']);
+    }
+    $v = (string)$pdo->query('SELECT VERSION()')->fetchColumn();
+    $engine = stripos($v, 'mariadb') !== false ? 'MariaDB' : 'MySQL';
+    $from = $s['manifest']['database'] ?? null;
+    if ($from !== null && (($from['engine'] ?? '') !== $engine || (int)($from['version'] ?? 0) > (int)$v)) {
+        $s['warnings'][] = ['code' => 'engine', 'items' => [$from['engine'] . ' ' . $from['version'], $engine . ' ' . $v]];
+    }
+    $counts = [];
+    foreach ($s['info']['tables'] ?? [] as $t) {
+        $counts[(string)$t['name']] = (int)$t['rows'];
+    }
+    $target = dpTables($pdo);
+    $lower = array_combine(array_map('strtolower', $target), $target);
+    $tables = $case = [];
+    foreach ($here as $t) {
+        $row = ['name' => $t, 'state' => in_array($t, $target, true) ? 'replace' : 'new', 'rows_backup' => $counts[$t] ?? (isset($c['with_rows'][$t]) ? null : 0), 'rows_now' => null, 'changes' => []];
+        if ($row['state'] === 'new' && isset($lower[strtolower($t)])) {
+            $case[] = $t . ' / ' . $lower[strtolower($t)];
+        }
+        if ($row['state'] === 'replace') {
+            $row['rows_now'] = (int)$pdo->query('SELECT COUNT(*) FROM ' . dpQ($t))->fetchColumn();
+            $row['changes'] = dpTableDiff((string)$c['tables'][$t], (string)$pdo->query('SHOW CREATE TABLE ' . dpQ($t))->fetch(PDO::FETCH_NUM)[1], isset($c['altered'][$t]));
+        }
+        $tables[] = $row;
+    }
+    $problem('letter_case', $case);
+    $only = [];
+    foreach (array_diff($target, $here) as $t) {
+        $only[] = ['name' => $t, 'rows' => (int)$pdo->query('SELECT COUNT(*) FROM ' . dpQ($t))->fetchColumn()];
+    }
+    $others = [];
+    foreach (dpObjectNames($pdo) as $kind => $names) {
+        foreach (array_diff($names, array_map('strval', array_keys($c['objects'][strtolower($kind)] ?? []))) as $n) {
+            $others[] = strtolower($kind) . ' ' . $n;
+        }
+    }
+    return ['tables' => $tables, 'only_target' => $only, 'only_target_objects' => $others, 'objects' => array_map('count', $c['objects']), 'version' => $v, 'name' => (string)dpDbConfig()['name'],
+        'size' => $c['size']];
+}
+
+/** What differs between the table of the backup and the target's: columns, and indexes unless the file adds them later. */
+function dpTableDiff(string $backup, string $target, bool $altered): array
+{
+    $a = dpDdlParts($backup);
+    $b = dpDdlParts($target);
+    $out = [];
+    foreach ($altered ? ['columns'] : ['columns', 'keys'] as $k) {
+        $what = $k === 'columns' ? 'column' : 'index';
+        foreach ($a[$k] as $n => $d) {
+            if (!isset($b[$k][$n])) {
+                $out[] = ['what' => $what, 'name' => (string)$n, 'state' => 'only_backup', 'backup' => $d];
+            } elseif (dpColumnNorm($d) !== dpColumnNorm($b[$k][$n])) {
+                $out[] = ['what' => $what, 'name' => (string)$n, 'state' => 'different', 'backup' => $d, 'target' => $b[$k][$n]];
+            }
+        }
+        foreach (array_diff_key($b[$k], $a[$k]) as $n => $d) {
+            $out[] = ['what' => $what, 'name' => (string)$n, 'state' => 'only_target', 'target' => $d];
+        }
+    }
+    return $out;
+}
+
+/** The work of a check, as restore_run needs it (its state, without its answer). */
+function dpCheckedBackup(string $id): array
+{
+    $c = dpJobLoad($id);
+    if ($c === null || $c['kind'] !== 'restore_check' || empty($c['result']['valid'])) {
+        throw new RuntimeException('This backup was not checked, or was refused: check it again.');
+    }
+    if ($c['started'] < time() - 86400) {
+        throw new RuntimeException('This check is more than a day old: check the backup again.');
+    }
+    return $c;
+}
+
+/**
+ * Applies a checked backup. check: the job of restore_check; db, files: what is restored; conflicts: "overwrite" the
+ * different files, or "skip" them; drop_extra: also remove the tables that are not in the backup; confirmed: true.
+ * The job is always "<check>-run": asked twice, it runs once.
+ */
+function aRestoreRun(array $p): array
+{
+    if (!isset($p['state']['id'])) {
+        $p['job'] = dpSafeName($p['check'] ?? '') . '-run';
+    }
+    return dpJob('restore_run', $p, static function (string $id) use ($p): array {
+        if (($p['confirmed'] ?? false) !== true) {
+            throw new RuntimeException('The restoration was not confirmed.');
+        }
+        $c = dpCheckedBackup((string)$p['check']);
+        $s = ['check' => $c['id'], 'db' => (bool)($p['db'] ?? false) && $c['result']['has_db'], 'files' => (bool)($p['files'] ?? false) && $c['result']['has_files'],
+            'conflicts' => ($p['conflicts'] ?? '') === 'overwrite' ? 'overwrite' : 'skip', 'drop_extra' => (bool)($p['drop_extra'] ?? false), 'own' => $c['own'],
+            'zip_file' => $c['zip_file'], 'folder' => $c['folder'], 'recovery' => ['db' => '', 'files' => ''], 'phase' => 'save', 'touched_db' => false, 'touched_files' => false,
+            'load' => null, 'tries' => 0, 'at' => 0, 'n' => 0, 'total' => array_sum($c['count']), 'zip' => DpZip::state(), 'made' => 0,
+            'done_db' => null, 'done_files' => ['written' => 0, 'created' => 0, 'kept' => 0, 'same' => 0, 'protected' => 0]];
+        if (!$s['db'] && !$s['files']) {
+            throw new RuntimeException('Nothing to restore in this backup.');
+        }
+        $name = date('Ymd-His') . '-' . bin2hex(random_bytes(8));
+        if ($s['db']) {
+            $s['recovery']['db'] = 'db-' . $name . '.sql.gz';
+            $s['dump'] = dpDumpState(dpPdo(), (string)dpDbConfig()['name']);
+        }
+        if ($s['files']) {
+            $s['recovery']['files'] = 'files-' . $name . '.zip';
+        }
+        dpLog('Restoration started: ' . ($s['db'] ? 'database ' : '') . ($s['files'] ? 'files ' : '') . 'from ' . trim($c['db_file'] . ' ' . $c['zip_file']));
+        return $s;
+    }, static function (array &$s, bool $died): ?array {
+        if (!str_starts_with($s['phase'], 'undo')) {
+            try {
+                $r = dpRestoreStep($s, $died);
+            } catch (\Throwable $e) {
+                $s['failure'] = ['message' => $e->getMessage(), 'phase' => $s['phase']];
+                dpLog('Restoration stopped (' . $s['phase'] . '): ' . $e->getMessage());
+                if (!$s['touched_db'] && !$s['touched_files']) {
+                    return ['restored' => false, 'untouched' => true, 'failure' => $s['failure'], 'recovery' => $s['recovery']];
+                }
+                dpStartUndo($s);
+                return null;
+            }
+            return $r;
+        }
+        try {
+            return dpUndoStep($s, $died);
+        } catch (\Throwable $e) {
+            dpLog('Recovery point NOT put back: ' . $e->getMessage());
+            $s['failure']['undo'] = $e->getMessage();
+            return ['restored' => false, 'rolled_back' => false, 'failure' => $s['failure'], 'recovery' => $s['recovery'], 'run' => $s['id']];
+        }
+    });
+}
+
+function dpStartUndo(array &$s): void
+{
+    $s['phase'] = $s['touched_db'] ? 'undo_db' : 'undo_files';
+    $s['load'] = null;
+    $s['tries'] = 0;
+    $s['at'] = $s['n'] = 0;
+}
+
+function dpRestoreStep(array &$s, bool $died): ?array
+{
+    $work = dpPrivate('work') . '/' . $s['check'];
+    $say = static function (string $phase, int $n, int $total) use (&$s): void {
+        $s['step'] = ['phase' => $phase, 'n' => $n, 'total' => $total];
+        $s['progress'] = $phase . ': ' . $n . ' / ' . $total;
+    };
+    if ($s['phase'] === 'save') {   // the recovery point: the database, and every file about to be replaced
+        if ($s['db'] && !$s['dump']['done']) {
+            dpDumpStep(dpPdo(), dpPrivate('backups') . '/' . $s['recovery']['db'], $s['dump'], dpUntil());
+            $say('save_db', $s['dump']['i'], count($s['dump']['tables']));
+            if (!$s['dump']['done']) {
+                return null;
+            }
+            if ($s['dump']['warnings'] !== [] && $s['drop_extra']) {
+                throw new RuntimeException('The recovery point would be incomplete: ' . implode('; ', $s['dump']['warnings']));
+            }
+        }
+        if ($s['files']) {
+            $made = fopen(dpJobDir($s['id']) . '/made.lst', 'c+b');
+            ftruncate($made, (int)$s['made']);
+            fseek($made, (int)$s['made']);
+            $zip = new DpZip(dpPrivate('backups') . '/' . $s['recovery']['files'], $s['zip']);
+            $end = dpEachLine($work . '/plan.lst', $s, static function (array $x) use (&$s, $zip, $made): void {
+                [$rel, , $sha, , $state] = $x;
+                if ($state === 'protected' || $state === 'blocked' || $state === 'same') {
+                    return;
+                }
+                $f = dpPlaceOf($rel);
+                if ($f === null) {
+                    throw new RuntimeException('A folder or a link now stands where this file goes: ' . $rel);
+                }
+                if (is_file($f)) {
+                    if ($s['conflicts'] === 'overwrite') {
+                        try {
+                            $zip->addFile($rel, $f);
+                        } catch (DpUnreadable) {
+                            throw new RuntimeException('This file cannot be read, so not saved first: ' . $rel);
+                        }
+                    }
+                } else {
+                    $dirs = [];
+                    for ($d = dirname($rel); $d !== '.' && !is_dir(DP_ROOT . '/' . $d); $d = dirname($d)) {
+                        $dirs[] = $d;
+                    }
+                    dpAddLine($made, [$rel, $sha, $dirs]);
+                }
+            });
+            $zip->close($end);
+            fflush($made);
+            $s['made'] = ftell($made);
+            fclose($made);
+            $say('save_files', $s['n'], $s['total']);
+            if (!$end) {
+                return null;
+            }
+        }
+        $s['at'] = $s['n'] = 0;
+        $s['phase'] = $s['db'] ? 'db' : 'files';
+        return null;   // the state with the recovery point is saved before anything changes
+    }
+    if ($s['phase'] === 'db') {
+        $s['touched_db'] = true;
+        $c = dpJobLoad($s['check']);
+        dpReload(dpPdo(), $work . '/database.sql', $s, $died, static function () use ($s, $c): void {
+            dpJobSave($s);   // "touched" is known even if PHP is stopped right after
+            $pdo = dpPdo();
+            if ($s['drop_extra']) {
+                dpDropAll($pdo);
+                return;
+            }
+            foreach (['event', 'trigger', 'view', 'procedure', 'function'] as $kind) {
+                foreach (array_keys($c['scan']['objects'][$kind] ?? []) as $n) {
+                    $pdo->exec('DROP ' . strtoupper($kind) . ' IF EXISTS ' . dpQ((string)$n));
+                }
+            }
+            $views = dpTables($pdo, 'VIEW');
+            foreach (array_keys($c['scan']['tables']) as $n) {
+                $pdo->exec('DROP ' . (in_array((string)$n, $views, true) ? 'VIEW' : 'TABLE') . ' IF EXISTS ' . dpQ((string)$n));
+            }
+        });
+        $say('db', $s['load']['progress'], 100);
+        if (!$s['load']['done']) {
+            return null;
+        }
+        $s['done_db'] = dpCheckLoaded($c);
+        if ($s['done_db']['missing'] !== []) {
+            throw new RuntimeException('Tables missing after the load: ' . implode(', ', $s['done_db']['missing']));
+        }
+        $s['phase'] = 'files';
+        if ($s['files']) {
+            return null;
+        }
+    }
+    if ($s['files']) {
+        $s['touched_files'] = true;
+        dpJobSave($s);
+        $zip = new ZipArchive();
+        if ($zip->open(dpPrivate($s['folder']) . '/' . $s['zip_file']) !== true) {
+            throw new RuntimeException('The archive is no longer readable on the target.');
+        }
+        $end = dpEachLine($work . '/plan.lst', $s, static function (array $x) use (&$s, $zip): void {
+            [$rel, $entry, $sha, $size, $state] = $x;
+            if ($state === 'same' || $state === 'protected') {
+                $s['done_files'][$state]++;
+                return;
+            }
+            $f = dpPlaceOf($rel);
+            if ($f === null) {
+                throw new RuntimeException('A folder or a link now stands where this file goes: ' . $rel);
+            }
+            $there = is_file($f);
+            if ($there && $state === 'different' && $s['conflicts'] !== 'overwrite') {
+                $s['done_files']['kept']++;
+                return;
+            }
+            dpPutEntry($zip, $entry, (int)$size, $sha, $f);
+            $s['done_files'][$there && $state === 'different' ? 'written' : 'created']++;
+        });
+        $say('files', $s['n'], $s['total']);
+        if (!$end) {
+            return null;
+        }
+        @unlink(dpPrivate() . '/manifest.json');   // the release there is no longer known: the next one compares every file
+    }
+    dpPruneBackups();
+    dpLog('Restoration done. Recovery point: ' . trim($s['recovery']['db'] . ' ' . $s['recovery']['files']));
+    return ['restored' => true, 'db' => $s['done_db'] === null ? null : $s['done_db'] + ['statements' => $s['load']['statements'], 'skipped' => $s['load']['skipped']],
+        'files' => $s['files'] ? $s['done_files'] : null, 'recovery' => $s['recovery'], 'run' => $s['id']];
+}
+
+/** Writes an entry of the archive beside its place, checks it, then puts it there. */
+function dpPutEntry(ZipArchive $zip, string $entry, int $size, string $sha, string $f): void
+{
+    $dir = dirname($f);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        throw new RuntimeException('Cannot create folder ' . $dir);
+    }
+    $tmp = $f . '.dp-tmp';
+    $to = @fopen($tmp, 'wb');
+    if ($to === false) {
+        throw new RuntimeException('Cannot write ' . $f);
+    }
+    try {
+        $got = dpReadEntry($zip, $entry, $size, $to);
+    } finally {
+        fclose($to);
+    }
+    if ($sha !== '' && !hash_equals($sha, $got)) {
+        @unlink($tmp);
+        throw new RuntimeException('Damaged in the archive: ' . $entry);
+    }
+    dpSwapIn($tmp, $f);
+}
+
+function dpSwapIn(string $tmp, string $path): void
+{
+    if (!@rename($tmp, $path)) {
+        @unlink($path);
+        if (!@rename($tmp, $path)) {
+            @unlink($tmp);
+            throw new RuntimeException('Cannot replace ' . $path);
+        }
+    }
+    if (function_exists('opcache_invalidate')) {
+        @opcache_invalidate($path, true);
+    }
+}
+
+/** After a load: every table there, with the rows the backup announced, and no row pointing at nothing. */
+function dpCheckLoaded(array $c): array
+{
+    $pdo = dpPdo();
+    $have = array_map('strtolower', dpTables($pdo));
+    $here = array_map('strval', array_keys($c['scan']['tables']));
+    $missing = array_values(array_filter($here, static fn (string $t): bool => !in_array(strtolower($t), $have, true)));
+    $rows = 0;
+    $differ = [];
+    $want = array_column($c['info']['tables'] ?? [], 'rows', 'name');
+    foreach (array_diff($here, $missing) as $t) {
+        $n = (int)$pdo->query('SELECT COUNT(*) FROM ' . dpQ($t))->fetchColumn();
+        $rows += $n;
+        if (isset($want[$t]) && (int)$want[$t] !== $n) {
+            $differ[] = ['table' => $t, 'expected' => (int)$want[$t], 'rows' => $n];
+        }
+    }
+    return ['tables' => count($here) - count($missing), 'rows' => $rows, 'missing' => $missing, 'rows_differ' => $differ, 'orphans' => dpOrphans($pdo, $here)];
+}
+
+/** Rows whose foreign key points at a row that is not there: [table, column, references, n]. */
+function dpOrphans(PDO $pdo, array $tables): array
+{
+    $fk = [];
+    foreach ($pdo->query('SELECT CONSTRAINT_NAME, TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE
+            WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_SCHEMA = DATABASE() ORDER BY CONSTRAINT_NAME, ORDINAL_POSITION')->fetchAll(PDO::FETCH_NUM) as [$k, $t, $c, $rt, $rc]) {
+        $fk[$t . "\0" . $k][] = [(string)$t, (string)$c, (string)$rt, (string)$rc];
+    }
+    $out = [];
+    foreach ($fk as $cols) {
+        [$t, , $rt] = $cols[0];
+        if ((!in_array($t, $tables, true) && !in_array($rt, $tables, true)) || microtime(true) > DP_START + 60) {
+            continue;
+        }
+        try {
+            $n = (int)$pdo->query('SELECT COUNT(*) FROM ' . dpQ($t) . ' c LEFT JOIN ' . dpQ($rt) . ' p ON ' . implode(' AND ', array_map(static fn (array $x): string => 'p.' . dpQ($x[3]) . ' = c.' . dpQ($x[1]), $cols))
+                . ' WHERE p.' . dpQ($cols[0][3]) . ' IS NULL AND ' . implode(' AND ', array_map(static fn (array $x): string => 'c.' . dpQ($x[1]) . ' IS NOT NULL', $cols)))->fetchColumn();
+        } catch (\Throwable) {
+            continue;   // the table it points at is not there
+        }
+        if ($n > 0) {
+            $out[] = ['table' => $t, 'column' => implode(', ', array_column($cols, 1)), 'references' => $rt, 'rows' => $n];
+        }
+    }
+    return $out;
+}
+
+/** Puts the recovery point back: the whole database as it was, the files replaced, without the files added. */
+function dpUndoStep(array &$s, bool $died): ?array
+{
+    if ($s['phase'] === 'undo_db') {
+        $f = dpJobDir($s['id']) . '/undo.sql';
+        if ($s['load'] === null) {
+            dpPlainSql(dpPrivate('backups') . '/' . $s['recovery']['db'], $f);
+        }
+        dpReload(dpPdo(), $f, $s, $died, static fn () => dpDropAll(dpPdo()));
+        $s['step'] = ['phase' => 'undo_db', 'n' => $s['load']['progress'], 'total' => 100];
+        $s['progress'] = 'undo_db: ' . $s['load']['progress'] . ' %';
+        if (!$s['load']['done']) {
+            return null;
+        }
+        $now = dpCounts(dpPdo());
+        foreach ($s['dump']['rows'] as $t => $n) {
+            if ($t !== '_deploy_migrations' && ($now[$t] ?? -1) !== $n) {
+                throw new RuntimeException('Table ' . $t . ': ' . ($now[$t] ?? 'missing') . ' rows instead of ' . $n);
+            }
+        }
+        $s['phase'] = 'undo_files';
+        if ($s['touched_files']) {
+            return null;
+        }
+    }
+    if ($s['touched_files']) {
+        $zip = new ZipArchive();
+        $zf = dpPrivate('backups') . '/' . $s['recovery']['files'];
+        if ($zip->open($zf) === true) {   // no file replaced: an empty archive, which cannot be opened everywhere
+            for ($i = $s['n']; $i < $zip->numFiles; $i++) {
+                $st = $zip->statIndex($i);
+                $f = dpPlaceOf((string)$st['name']);
+                try {
+                    if ($f === null) {
+                        throw new RuntimeException('its place is taken');
+                    }
+                    // the restoration did not reach this one: left alone (it may be the very file that cannot be written)
+                    if (!is_file($f) || filesize($f) !== (int)$st['size'] || hash_file('sha256', $f) !== dpReadEntry($zip, (string)$st['name'], (int)$st['size'])) {
+                        dpPutEntry($zip, (string)$st['name'], (int)$st['size'], '', $f);
+                    }
+                } catch (\Throwable $e) {
+                    $s['not_back'][] = $st['name'] . ' (' . $e->getMessage() . ')';   // the others are still put back
+                }
+                $s['n'] = $i + 1;
+                if (microtime(true) > dpUntil()) {
+                    $s['step'] = ['phase' => 'undo_files', 'n' => $s['n'], 'total' => $zip->numFiles];
+                    return null;
+                }
+            }
+        } elseif ((int)$s['zip']['n'] > 0) {
+            throw new RuntimeException('Unreadable recovery point: ' . $s['recovery']['files']);
+        }
+        $dirs = [];
+        foreach (@file(dpJobDir($s['id']) . '/made.lst') ?: [] as $l) {
+            [$rel, $sha, $d] = json_decode($l, true);
+            $f = DP_ROOT . '/' . $rel;
+            if (is_file($f) && hash_file('sha256', $f) === $sha) {   // only the file this restoration added
+                @unlink($f);
+            }
+            foreach ($d as $x) {
+                $dirs[$x] = strlen($x);
+            }
+        }
+        arsort($dirs);
+        foreach (array_keys($dirs) as $d) {
+            @rmdir(DP_ROOT . '/' . $d);   // the empty ones
+        }
+    }
+    if (($s['not_back'] ?? []) !== []) {
+        $left = $s['not_back'];
+        unset($s['not_back']);
+        throw new RuntimeException('Files not put back: ' . implode(', ', array_slice($left, 0, 20)));
+    }
+    dpLog('Recovery point put back: ' . trim($s['recovery']['db'] . ' ' . $s['recovery']['files']));
+    return ['restored' => false, 'rolled_back' => true, 'by_hand' => (bool)($s['by_hand'] ?? false), 'failure' => $s['failure'] ?? null, 'recovery' => $s['recovery'], 'run' => $s['id']];
+}
+
+/** Puts back the recovery point of a restoration that is done, that stopped halfway, or whose own return failed. */
+function aRestoreUndo(array $p): array
+{
+    if (!isset($p['state']['id'])) {
+        $id = dpSafeName($p['run'] ?? '');
+        $lock = fopen(dpPrivate('work') . '/' . $id . '/lock', 'c');
+        if ($lock === false || !flock($lock, LOCK_EX)) {
+            throw new RuntimeException('This restoration is no longer known on the target.');
+        }
+        $s = dpJobLoad($id);
+        if ($s === null || $s['kind'] !== 'restore_run') {
+            throw new RuntimeException('This restoration is no longer known on the target.');
+        }
+        if (!str_starts_with($s['phase'], 'undo') || (isset($s['result']) && empty($s['result']['rolled_back']))) {
+            if (!$s['touched_db'] && !$s['touched_files']) {
+                $s['result'] = ['ok' => true, 'done' => true, 'restored' => false, 'untouched' => true, 'recovery' => $s['recovery']];
+            } else {
+                unset($s['result']);
+                dpStartUndo($s);
+                $s['by_hand'] = true;
+                $s['running'] = false;
+            }
+            dpJobSave($s);
+        }
+        flock($lock, LOCK_UN);
+        fclose($lock);
+        $p['state'] = ['id' => $id];
+    }
+    return aRestoreRun($p);
+}
+
+/** A restoration that began and never ended (connection lost, app closed). */
+function dpPendingRestore(): ?array
+{
+    foreach (glob(dpPrivate('work') . '/*-run', GLOB_ONLYDIR) ?: [] as $d) {
+        $s = dpJobLoad(basename($d));
+        $bad = isset($s['result']) && ($s['result']['rolled_back'] ?? null) === false;
+        if ($s !== null && (!isset($s['result']) || $bad) && ($s['touched_db'] || $s['touched_files'])) {
+            return ['run' => $s['id'], 'phase' => $s['phase'], 'started' => date('Y-m-d H:i:s', (int)$s['started']), 'recovery' => $s['recovery'], 'failure' => $s['failure'] ?? null];
+        }
+    }
+    return null;
+}
+
+/** Forgets a finished job and its files; never a restoration that is not over. */
+function aJobDelete(array $p): array
+{
+    $id = dpSafeName($p['id'] ?? '');
+    $s = dpJobLoad($id);
+    if ($s !== null && $s['kind'] === 'restore_run' && !isset($s['result'])) {
+        throw new RuntimeException('This restoration is not over.');
+    }
+    dpRemoveTree(dpPrivate('work') . '/' . $id);
+    return ['ok' => true];
+}
+
+// =====================================================================================================================
+//  File manager: the project folder only. The agent, its private folder and .git are not shown; files that hold secrets
+//  are shown but can be neither read nor changed. What is deleted or replaced goes to a bin in the private folder.
+// =====================================================================================================================
+
+/** A path given by the app: [relative, absolute], inside the project folder whatever links it goes through. */
+function dpFsPath(string $rel, bool $exists = true): array
+{
+    $rel = trim(str_replace('\\', '/', $rel), '/');
+    if ($rel !== '' && (dpBadEntry($rel) !== '' || dpKept($rel, []) || dpKept($rel . '/', []))) {
+        throw new RuntimeException('Path refused: ' . $rel);
+    }
+    $abs = DP_ROOT . ($rel === '' ? '' : '/' . $rel);
+    if ($exists && !file_exists($abs)) {
+        throw new RuntimeException('No longer on the target: ' . ($rel === '' ? '/' : $rel));
+    }
+    $root = rtrim(str_replace('\\', '/', (string)realpath(DP_ROOT)), '/');
+    for ($there = $abs; realpath($there) === false; $there = dirname($there)) {
+    }
+    $real = str_replace('\\', '/', (string)realpath($there));
+    if ($real !== $root && !str_starts_with($real, $root . '/')) {
+        throw new RuntimeException('Path refused (outside the project folder): ' . $rel);
+    }
+    $priv = str_replace('\\', '/', (string)realpath(dpPrivate()));
+    if ($real === $priv || str_starts_with($real, $priv . '/')) {
+        throw new RuntimeException('Path refused: ' . $rel);
+    }
+    return [$rel, $abs];
+}
+
+/** One line of the list: n name, d folder, s size, m modified, l link, p protected (holds secrets), w writable. */
+function dpFsEntry(string $rel, string $abs): array
+{
+    $d = is_dir($abs);
+    $e = ['n' => basename($rel), 'd' => $d, 's' => $d ? null : (int)@filesize($abs), 'm' => (int)@filemtime($abs)];
+    if (dpIsLink($abs)) {
+        $e['l'] = true;
+        $e['d'] = $d || !is_file($abs);
+    }
+    if (dpSensitive($d ? $rel . '/' : $rel)) {
+        $e['p'] = true;
+    }
+    if (PHP_OS_FAMILY !== 'Windows' ? !is_writable($abs) : !$d && (fileperms($abs) & 0200) === 0) {
+        $e['w'] = false;
+    }
+    return $e;
+}
+
+function aFsList(array $p): array
+{
+    [$rel, $abs] = dpFsPath((string)($p['path'] ?? ''));
+    if (!is_dir($abs)) {
+        throw new RuntimeException('Not a folder: ' . $rel);
+    }
+    $names = @scandir($abs);
+    if ($names === false) {
+        throw new RuntimeException('PHP may not read this folder: ' . ($rel === '' ? '/' : $rel));
+    }
+    $out = [];
+    $hidden = 0;
+    foreach ($names as $n) {
+        if ($n === '.' || $n === '..') {
+            continue;
+        }
+        $r = ($rel === '' ? '' : $rel . '/') . $n;
+        if (dpKept($r, []) || dpKept($r . '/', [])) {
+            $hidden++;
+            continue;
+        }
+        $out[] = dpFsEntry($r, $abs . '/' . $n);
+        if (count($out) >= 50000) {
+            break;
+        }
+    }
+    return ['ok' => true, 'path' => $rel, 'entries' => $out, 'hidden' => $hidden, 'writable' => is_writable($abs), 'root' => DP_ROOT, 'cut' => count($out) >= 50000];
+}
+
+/** Files and folders under a folder whose name contains the text (or matches a pattern with * and ?). */
+function aFsSearch(array $p): array
+{
+    [$from] = dpFsPath((string)($p['path'] ?? ''));
+    $q = trim((string)($p['q'] ?? ''));
+    if ($q === '') {
+        return ['ok' => true, 'entries' => [], 'cut' => false];
+    }
+    $re = '#' . (strpbrk($q, '*?') !== false ? '^' . str_replace(['\*', '\?'], ['.*', '.'], preg_quote($q, '#')) . '$' : preg_quote($q, '#')) . '#iu';
+    $out = [];
+    $cut = false;
+    $stack = [$from];
+    while ($stack !== [] && !$cut) {
+        $dir = array_pop($stack);
+        foreach (@scandir(DP_ROOT . '/' . $dir) ?: [] as $n) {
+            if ($n === '.' || $n === '..') {
+                continue;
+            }
+            $r = ($dir === '' ? '' : $dir . '/') . $n;
+            $abs = DP_ROOT . '/' . $r;
+            if (dpKept($r, []) || dpKept($r . '/', [])) {
+                continue;
+            }
+            if (preg_match($re, $n) === 1) {
+                $out[] = ['path' => $r] + dpFsEntry($r, $abs);
+            }
+            if (!dpIsLink($abs) && is_dir($abs)) {
+                $stack[] = $r;
+            }
+        }
+        $cut = count($out) >= 2000 || dpTimeLeft() < 2;
+    }
+    return ['ok' => true, 'entries' => array_slice($out, 0, 2000), 'cut' => $cut && ($stack !== [] || count($out) > 2000)];
+}
+
+function dpFsChange(string $rel, string $abs): void
+{
+    if ($rel === '') {
+        throw new RuntimeException('The project folder itself cannot be changed.');
+    }
+    if (dpSensitive(is_dir($abs) ? $rel . '/' : $rel) || (is_file($abs) && dpHoldsPassword($abs))) {
+        throw new RuntimeException('Protected: this file holds secrets of the site (' . $rel . ').');
+    }
+}
+
+function aFsMkdir(array $p): array
+{
+    [$rel, $abs] = dpFsPath((string)($p['path'] ?? ''), false);
+    if ($rel === '' || file_exists($abs)) {
+        throw new RuntimeException('This name is already taken: ' . basename($rel));
+    }
+    if (!@mkdir($abs, 0775)) {
+        throw new RuntimeException('PHP may not create a folder here.');
+    }
+    return ['ok' => true];
+}
+
+/** Moves or renames: moves [{from, to}]. Never over something that exists. All or none of them are refused first. */
+function aFsMove(array $p): array
+{
+    $todo = [];
+    foreach ((array)($p['moves'] ?? []) as $m) {
+        [$from, $a] = dpFsPath((string)($m['from'] ?? ''));
+        [$to, $b] = dpFsPath((string)($m['to'] ?? ''), false);
+        dpFsChange($from, $a);
+        if ($to === '' || dpSensitive($to)) {
+            throw new RuntimeException('Name refused: ' . $to);
+        }
+        if (str_starts_with($to . '/', $from . '/') && $to !== $from) {
+            throw new RuntimeException('A folder cannot go into itself: ' . $from);
+        }
+        // changing only the case of a name is the same file on Windows
+        if (file_exists($b) && !(strcasecmp($from, $to) === 0 && $from !== $to && realpath($a) === realpath($b))) {
+            throw new RuntimeException('Already there: ' . $to);
+        }
+        $todo[] = [$from, $a, $to, $b];
+    }
+    $n = 0;
+    foreach ($todo as [$from, $a, , $b]) {
+        if (!@rename($a, $b)) {
+            throw new RuntimeException('PHP may not move ' . $from . ' (' . $n . ' moved before it).');
+        }
+        $n++;
+    }
+    dpLog('Files moved: ' . implode(', ', array_map(static fn (array $x): string => $x[0] . ' -> ' . $x[2], array_slice($todo, 0, 20))));
+    return ['ok' => true, 'moved' => $n];
+}
+
+/** To the bin: "bin/<id>/content", with where it comes from. */
+function dpToBin(string $rel, string $abs): string
+{
+    $us = explode(' ', microtime()); // the ids sort by time, also within one second
+    $id = date('Ymd-His', (int)$us[1]) . substr($us[0], 2, 6) . '-' . bin2hex(random_bytes(6));
+    $dir = dpPrivate('bin/' . $id);
+    $info = ['path' => $rel, 'folder' => is_dir($abs), 'date' => date('Y-m-d H:i:s'), 'size' => is_dir($abs) ? null : (int)filesize($abs)];
+    file_put_contents($dir . '/info.json', json_encode($info, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    if (!@rename($abs, $dir . '/content')) {
+        dpRemoveTree($dir);
+        throw new RuntimeException('PHP may not remove ' . $rel);
+    }
+    return $id;
+}
+
+function aFsDelete(array $p): array
+{
+    $todo = [];
+    foreach ((array)($p['paths'] ?? []) as $x) {
+        [$rel, $abs] = dpFsPath((string)$x);
+        dpFsChange($rel, $abs);
+        $todo[] = [$rel, $abs];
+    }
+    $ids = [];
+    foreach ($todo as [$rel, $abs]) {
+        $ids[] = dpToBin($rel, $abs);
+    }
+    dpLog('To the bin: ' . implode(', ', array_column(array_slice($todo, 0, 20), 0)));
+    return ['ok' => true, 'bin' => $ids];
+}
+
+function aFsBin(): array
+{
+    $out = [];
+    foreach (glob(dpPrivate('bin') . '/*', GLOB_ONLYDIR) ?: [] as $d) {
+        $i = json_decode((string)@file_get_contents($d . '/info.json'), true);
+        if (is_array($i)) {
+            $out[] = ['id' => basename($d)] + $i;
+        }
+    }
+    return ['ok' => true, 'items' => array_reverse($out)];
+}
+
+/** Puts items of the bin back where they were (never over something), or removes them for good. */
+function aFsBinDo(array $p): array
+{
+    $purge = ($p['do'] ?? '') === 'purge';
+    if ($purge && ($p['confirmed'] ?? false) !== true) {
+        throw new RuntimeException('Not confirmed.');
+    }
+    $n = 0;
+    foreach ((array)($p['ids'] ?? []) as $id) {
+        $d = dpPrivate('bin') . '/' . dpSafeName($id);
+        $i = json_decode((string)@file_get_contents($d . '/info.json'), true);
+        if (!is_array($i)) {
+            continue;
+        }
+        if (!$purge) {
+            [$rel, $abs] = dpFsPath((string)$i['path'], false);
+            if (file_exists($abs)) {
+                throw new RuntimeException('Already there: ' . $rel);
+            }
+            if (!is_dir(dirname($abs)) && !@mkdir(dirname($abs), 0775, true)) {
+                throw new RuntimeException('PHP may not create the folder of ' . $rel);
+            }
+            if (!@rename($d . '/content', $abs)) {
+                throw new RuntimeException('PHP may not put back ' . $rel);
+            }
+        }
+        dpRemoveTree($d);
+        $n++;
+    }
+    dpLog(($purge ? 'Removed from the bin: ' : 'Put back from the bin: ') . $n);
+    return ['ok' => true, 'done' => $n];
+}
+
+/** A file sent by the app (packages/) put in its place; the one it replaces goes to the bin. */
+function aFsPut(array $p): array
+{
+    [$rel, $abs] = dpFsPath((string)($p['to'] ?? ''), false);
+    $src = dpPrivate('packages') . '/' . dpSafeName($p['file'] ?? '');
+    try {
+        if ($rel === '' || is_dir($abs)) {
+            throw new RuntimeException('A folder has this name: ' . $rel);
+        }
+        dpFsChange($rel, $abs);
+        if (is_file($abs)) {
+            if (($p['replace'] ?? false) !== true) {
+                return ['ok' => false, 'code' => 'exists', 'message' => 'Already there: ' . $rel];
+            }
+            dpToBin($rel, $abs);
+        }
+        dpSwapIn($src, $abs);
+    } finally {
+        @unlink($src);
+    }
+    dpLog('File sent: ' . $rel);
+    return ['ok' => true];
+}
+
+/** A small text file, to look at it. */
+function aFsRead(array $p): array
+{
+    [$rel, $abs] = dpFsPath((string)($p['path'] ?? ''));
+    if (!is_file($abs)) {
+        throw new RuntimeException('Not a file: ' . $rel);
+    }
+    if (dpSensitive($rel) || dpHoldsPassword($abs)) {
+        return ['ok' => true, 'protected' => true];
+    }
+    $c = (string)file_get_contents($abs, false, null, 0, 524288);
+    return ['ok' => true, 'size' => (int)filesize($abs), 'text' => str_contains($c, "\0") ? null : mb_scrub($c), 'cut' => (int)filesize($abs) > 524288];
+}
+
+function aFsDownload(array $p): never
+{
+    [$rel, $abs] = dpFsPath((string)($p['path'] ?? ''));
+    if (!is_file($abs)) {
+        throw new RuntimeException('Not a file: ' . $rel);
+    }
+    if (dpSensitive($rel) || dpHoldsPassword($abs)) {
+        throw new RuntimeException('Protected: this file holds secrets of the site (' . $rel . ').');
+    }
+    dpStream($abs, $p);
 }
 
 // =====================================================================================================================
@@ -1972,12 +4194,7 @@ function dpStale(ZipArchive $zip, array $m, array $differ): array
 /** A file of the project as it is on the target, to show what a deployment would change in it. */
 function aFile(array $p): array
 {
-    $rel = dpSafePath((string)($p['path'] ?? ''));
-    $priv = dpPrivateRel();
-    if ($rel === null || ($priv !== '' && str_starts_with($rel, $priv)) || preg_match('#^deploy-agent[A-Za-z0-9_-]*\.php$#', $rel) === 1) {
-        throw new RuntimeException('Path refused: ' . (string)($p['path'] ?? ''));
-    }
-    $f = DP_ROOT . '/' . $rel;
+    [, $f] = dpFsPath((string)($p['path'] ?? ''), false);
     if (!is_file($f)) {
         return ['ok' => true, 'exists' => false];
     }
@@ -2058,40 +4275,16 @@ function dpCliImport(PDO $pdo, string $file, bool $replace): int
     if ($tables !== [] && !$replace) {
         throw new RuntimeException('The database is not empty (' . count($tables) . ' tables).');
     }
-    foreach (dpTables($pdo, 'VIEW') as $v) {
-        $pdo->exec('DROP VIEW IF EXISTS ' . dpQ($v));
-    }
-    foreach ($tables as $t) {
-        $pdo->exec('DROP TABLE IF EXISTS ' . dpQ($t));
-    }
-    $sql = $file;
-    if (str_ends_with($file, '.gz')) {
-        $sql = $file . '.sql';
-        $in = gzopen($file, 'rb');
-        $out = fopen($sql, 'wb');
-        while (!gzeof($in)) {
-            fwrite($out, (string)gzread($in, 1048576));
-        }
-        gzclose($in);
-        fclose($out);
-    }
-    $n = 0;
-    $r = new SqlReader($sql, 0);
+    $sql = $file . '.plain.sql';
     try {
-        while (($q = $r->next()) !== null) {
-            if (dpSkip($q)) {
-                continue;
-            }
-            $pdo->exec($q);
-            $n++;
-        }
+        dpPlainSql($file, $sql);   // read whole before anything is dropped
+        dpDropAll($pdo);
+        $s = dpLoadState($sql);
+        dpLoadStep($pdo, $sql, $s, INF);
+        return $s['statements'];
     } finally {
-        if ($sql !== $file) {
-            @unlink($sql);
-        }
+        @unlink($sql);
     }
-    $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-    return $n;
 }
 
 /** A value for a grid: text cut at 120 characters, binary shown as such, NULL kept. */

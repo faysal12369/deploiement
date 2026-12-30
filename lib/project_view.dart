@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'app_state.dart';
+import 'auto_save.dart';
 import 'dialogs.dart';
 import 'git.dart';
 import 'i18n.dart';
@@ -25,8 +26,9 @@ class ProjectPage extends StatefulWidget {
   State<ProjectPage> createState() => _ProjectPageState();
 }
 
-class _ProjectPageState extends State<ProjectPage> {
+class _ProjectPageState extends State<ProjectPage> with AutoSave {
   late Project p = widget.project.copy();
+  @override
   late final c = <String, TextEditingController>{
     'name': TextEditingController(text: p.name),
     'folder': TextEditingController(text: p.folder),
@@ -44,75 +46,15 @@ class _ProjectPageState extends State<ProjectPage> {
   };
   bool showPass = false;
 
+  @override
   AppState get app => widget.app;
-
-  // ---- every change is saved by itself: a moment later, on leaving the page, on closing the app
-  Timer? _autoTimer;
-  bool _dirty = false;
-  final saved = ValueNotifier<bool?>(null); // the mark next to the title: null nothing changed, false saving, true saved
-  final _texts = <String, String>{};
-
-  @override
-  void initState() {
-    super.initState();
-    for (final e in c.entries) {
-      _texts[e.key] = e.value.text;
-      e.value.addListener(() {
-        if (_texts[e.key] == e.value.text) return; // only the cursor moved
-        _texts[e.key] = e.value.text;
-        _later();
-      });
-    }
-    app.flushers.add(_flushQuietly);
-  }
-
-  void _later() {
-    _dirty = true;
-    saved.value = false;
-    _autoTimer?.cancel();
-    _autoTimer = Timer(const Duration(milliseconds: 700), _flush);
-  }
-
-  void _flush() {
-    _autoTimer?.cancel();
-    if (!_dirty || !mounted) return;
-    _dirty = false;
-    _apply();
-    app.save();
-    saved.value = true;
-  }
-
-  /// When leaving the page or closing the app: written to disk without redrawing anything.
-  void _flushQuietly() {
-    _autoTimer?.cancel();
-    if (!_dirty) return;
-    _dirty = false;
-    _apply();
-    app.persistQuietly();
-  }
-
-  @override
-  void setState(VoidCallback fn) {
-    super.setState(fn);
-    _later();
-  }
-
-  @override
-  void dispose() {
-    _flushQuietly();
-    app.flushers.remove(_flushQuietly);
-    saved.dispose();
-    for (final x in c.values) {
-      x.dispose();
-    }
-    super.dispose();
-  }
 
   List<String> _lines(String k) => c[k]!.text.split('\n').map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
   DbSettings get _db => DbSettings(host: c['dbHost']!.text.trim(), port: c['dbPort']!.text.trim(), name: c['dbName']!.text.trim(), user: c['dbUser']!.text.trim(), pass: c['dbPass']!.text);
 
   /// What is on the screen into the project (an empty name keeps the previous one).
-  void _apply() {
+  @override
+  void apply() {
     final name = c['name']!.text.trim();
     widget.project
       ..name = name.isEmpty ? widget.project.name : name
@@ -134,8 +76,7 @@ class _ProjectPageState extends State<ProjectPage> {
       app.notify(tr('The project needs a name.'), severity: Severity.warning);
       return false;
     }
-    _dirty = true;
-    _flush();
+    saveNow();
     return true;
   }
 
@@ -187,7 +128,7 @@ class _ProjectPageState extends State<ProjectPage> {
   }
 
   Future<void> _remove() async {
-    _flushQuietly(); // what was just typed goes with it, and comes back with "Undo"
+    flushQuietly(); // what was just typed goes with it, and comes back with "Undo"
     await askRemoveProject(context, app, widget.project);
   }
 
@@ -229,91 +170,86 @@ class _ProjectPageState extends State<ProjectPage> {
               for (final t in widget.project.targets) TargetRow(app, t, showTransport: true),
           ]),
         ),
-        Section(
-          tr('Settings'),
+        FormBlock(
+          title: tr('Name and folder'),
+          description: tr('The folder on this PC is the source of every deployment.'),
+          child: FieldRow([
+            Field(tr('Name'), c['name']!),
+            Field(tr('Folder on this PC'), c['folder']!,
+                monospace: true,
+                placeholder: r'C:\xampp\htdocs\my-app',
+                suffix: fieldButton(Icons.folder_open_outlined, tr('Browse'), _browse)),
+          ], widths: const [200, -1]),
+        ),
+        FormBlock(
+          title: tr('Files'),
+          description: tr('One pattern per line, like .gitignore: "vendor/" a folder, "*.log" by name, "/config/local.php" from the root.'),
+          child: FieldRow([
+            Field(tr('Never sent'), c['exclude']!, monospace: true, maxLines: 7, help: tr('Development files: .git/, node_modules/, tests/…')),
+            Field(tr('Kept on the targets'), c['keep']!, monospace: true, maxLines: 7, help: tr('Never sent, never overwritten nor deleted on a target: .env, uploads/, storage/…')),
+          ]),
+        ),
+        FormBlock(
+          title: tr('Migrations'),
+          description: tr('SQL files run in name order, once each, recorded in the `_deploy_migrations` table of the target.'),
+          trailing: OutlinedButton(
+            key: const ValueKey('new-migration'),
+            onPressed: () => showSqlDialog(context, app, widget.project, migration: true),
+            child: Text(tr('New SQL migration…')),
+          ),
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            FormBlock(
-              title: tr('Name and folder'),
-              description: tr('The folder on this PC is the source of every deployment.'),
-              child: FieldRow([
-                Field(tr('Name'), c['name']!),
-                Field(tr('Folder on this PC'), c['folder']!,
-                    monospace: true,
-                    placeholder: r'C:\xampp\htdocs\my-app',
-                    suffix: fieldButton(Icons.folder_open_outlined, tr('Browse'), _browse)),
-              ], widths: const [200, -1]),
-            ),
-            FormBlock(
-              title: tr('Files'),
-              description: tr('One pattern per line, like .gitignore: "vendor/" a folder, "*.log" by name, "/config/local.php" from the root.'),
-              child: FieldRow([
-                Field(tr('Never sent'), c['exclude']!, monospace: true, maxLines: 7, help: tr('Development files: .git/, node_modules/, tests/…')),
-                Field(tr('Kept on the targets'), c['keep']!, monospace: true, maxLines: 7, help: tr('Never sent, never overwritten nor deleted on a target: .env, uploads/, storage/…')),
-              ]),
-            ),
-            FormBlock(
-              title: tr('Migrations'),
-              description: tr('SQL files run in name order, once each, recorded in the `_deploy_migrations` table of the target.'),
-              trailing: OutlinedButton(
-                key: const ValueKey('new-migration'),
-                onPressed: () => showSqlDialog(context, app, widget.project, migration: true),
-                child: Text(tr('New SQL migration…')),
-              ),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                FieldRow([
-                  Field(tr('Folder (relative to the project)'), c['migFolder']!, monospace: true, placeholder: 'database/migrations', help: tr('Empty: no migrations.')),
-                  Field(tr('Never run'), c['migSkip']!, monospace: true, placeholder: '*_rollback.sql'),
-                ], widths: const [-1, 200]),
-                const SizedBox(height: 10),
-                CheckLine(
-                  tr('Run a migration again when its file changes'),
-                  value: p.rerunChangedMigrations,
-                  onChanged: (v) => setState(() => p.rerunChangedMigrations = v),
-                  help: tr('Only if your migrations can be replayed safely (CREATE TABLE IF NOT EXISTS, INSERT IGNORE…).'),
-                ),
-              ]),
-            ),
-            FormBlock(
-              title: tr('Local database'),
-              description: tr('Optional: its structure checks the targets, its synced tables are pushed, and it can be copied to a target.'),
-              trailing: OutlinedButton(onPressed: _testDb, child: Text(tr('Test'))),
-              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                FieldRow([Field(tr('Host'), c['dbHost']!, monospace: true), Field(tr('Port'), c['dbPort']!, monospace: true)], widths: const [-1, 90]),
-                const SizedBox(height: 14),
-                FieldRow([
-                  Field(tr('Database'), c['dbName']!, monospace: true, help: tr('Empty: no local database.')),
-                  Field(tr('User'), c['dbUser']!, monospace: true),
-                  Field(tr('Password'), c['dbPass']!, obscure: !showPass),
-                ]),
-                const SizedBox(height: 8),
-                CheckLine(tr('Show passwords'), value: showPass, onChanged: (v) => setState(() => showPass = v)),
-              ]),
-            ),
-            FormBlock(
-              title: tr('Tables: structure and data'),
-              description: tr('For each table of the local database: "Structure" makes the table of the target like this PC\'s at every deployment (created, columns and indexes added, columns changed — nothing removed, no SQL to write). "Data" also sends its rows: added or updated, never deleted, matched by a key (a unique index), never by their id.'),
-              trailing: OutlinedButton(key: const ValueKey('add-tables'), onPressed: _addTables, child: Text(tr('Add tables…'))),
-              child: p.sync.isEmpty
-                  ? Text(tr('None.'), style: ty.small)
-                  : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                      for (final (i, s) in p.sync.indexed) _SyncRow(s, key: ValueKey(s), onChanged: _later, onRemove: () => setState(() => p.sync.removeAt(i))),
-                    ]),
-            ),
-            FormBlock(
-              title: tr('Comparing databases'),
-              description: tr('"Compare databases" finds the rows of this PC missing on a target, and the reverse. A row is recognised by its key (hf_ref, a unique index, a primary key that is not a counter), never by its id.'),
-              child: FieldRow([
-                Field(tr('Counted only'), c['countOnly']!, monospace: true, maxLines: 5, help: tr('Tables that always differ (logs, sessions…): one pattern per line, "*_log".')),
-                Field(tr('Keys of tables'), c['keys']!, monospace: true, maxLines: 5, placeholder: 'orders: number', help: tr('For a table without a unique index: "table: column, column", one per line.')),
-              ]),
-            ),
-            if (kGitHub) _GitBlock(app, widget.project, key: ValueKey('git-${widget.project.id}-${widget.project.folder}')),
-            FormBlock(
-              title: tr('Delete this project'),
-              description: tr('Its settings and its targets are deleted from this app. Nothing is touched on this PC nor on the servers.'),
-              child: Align(alignment: Alignment.centerLeft, child: DangerButton(tr('Delete this project…'), onPressed: app.busy ? null : _remove)),
+            FieldRow([
+              Field(tr('Folder (relative to the project)'), c['migFolder']!, monospace: true, placeholder: 'database/migrations', help: tr('Empty: no migrations.')),
+              Field(tr('Never run'), c['migSkip']!, monospace: true, placeholder: '*_rollback.sql'),
+            ], widths: const [-1, 200]),
+            const SizedBox(height: 10),
+            CheckLine(
+              tr('Run a migration again when its file changes'),
+              value: p.rerunChangedMigrations,
+              onChanged: (v) => setState(() => p.rerunChangedMigrations = v),
+              help: tr('Only if your migrations can be replayed safely (CREATE TABLE IF NOT EXISTS, INSERT IGNORE…).'),
             ),
           ]),
+        ),
+        FormBlock(
+          title: tr('Local database'),
+          description: tr('Optional: its structure checks the targets, its synced tables are pushed, and it can be copied to a target.'),
+          trailing: OutlinedButton(onPressed: _testDb, child: Text(tr('Test'))),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            FieldRow([Field(tr('Host'), c['dbHost']!, monospace: true), Field(tr('Port'), c['dbPort']!, monospace: true)], widths: const [-1, 90]),
+            const SizedBox(height: 14),
+            FieldRow([
+              Field(tr('Database'), c['dbName']!, monospace: true, help: tr('Empty: no local database.')),
+              Field(tr('User'), c['dbUser']!, monospace: true),
+              Field(tr('Password'), c['dbPass']!, obscure: !showPass),
+            ]),
+            const SizedBox(height: 8),
+            CheckLine(tr('Show passwords'), value: showPass, onChanged: (v) => setState(() => showPass = v)),
+          ]),
+        ),
+        FormBlock(
+          title: tr('Tables: structure and data'),
+          description: tr('For each table of the local database: "Structure" makes the table of the target like this PC\'s at every deployment (created, columns and indexes added, columns changed — nothing removed, no SQL to write). "Data" also sends its rows: added or updated, never deleted, matched by a key (a unique index), never by their id.'),
+          trailing: OutlinedButton(key: const ValueKey('add-tables'), onPressed: _addTables, child: Text(tr('Add tables…'))),
+          child: p.sync.isEmpty
+              ? Text(tr('None.'), style: ty.small)
+              : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  for (final (i, s) in p.sync.indexed) _SyncRow(s, key: ValueKey(s), onChanged: saveLater, onRemove: () => setState(() => p.sync.removeAt(i))),
+                ]),
+        ),
+        FormBlock(
+          title: tr('Comparing databases'),
+          description: tr('"Compare databases" finds the rows of this PC missing on a target, and the reverse. A row is recognised by its key (hf_ref, a unique index, a primary key that is not a counter), never by its id.'),
+          child: FieldRow([
+            Field(tr('Counted only'), c['countOnly']!, monospace: true, maxLines: 5, help: tr('Tables that always differ (logs, sessions…): one pattern per line, "*_log".')),
+            Field(tr('Keys of tables'), c['keys']!, monospace: true, maxLines: 5, placeholder: 'orders: number', help: tr('For a table without a unique index: "table: column, column", one per line.')),
+          ]),
+        ),
+        if (kGitHub) _GitBlock(app, widget.project, key: ValueKey('git-${widget.project.id}-${widget.project.folder}')),
+        FormBlock(
+          title: tr('Delete this project'),
+          description: tr('Its settings and its targets are deleted from this app. Nothing is touched on this PC nor on the servers.'),
+          child: Align(alignment: Alignment.centerLeft, child: DangerButton(tr('Delete this project…'), onPressed: app.busy ? null : _remove)),
         ),
       ],
     );

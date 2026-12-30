@@ -1,5 +1,5 @@
 // What every button does, step by step, told in the log.
-//   Test · Place agent · Simulate · Deploy · Install · Replace database · Backup · Restore
+//   Test · Place agent · Simulate · Deploy · Install · Replace database  (exports, restorations, files: cible_ops.dart)
 // Rules: every write on a target is preceded by a backup of its database (and files); a deployment keeps the target's
 // data (files, migrations, synced tables only); installing or replacing a database puts a FULL COPY of the local
 // database or of another target's database.
@@ -13,7 +13,9 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
 
 import 'agent_client.dart';
+import 'backup_library.dart';
 import 'clone.dart';
+import 'format.dart';
 import 'git.dart';
 import 'i18n.dart';
 import 'local.dart';
@@ -23,6 +25,11 @@ import 'report_html.dart';
 import 'sql_view.dart';
 import 'results.dart';
 import 'transport.dart';
+
+part 'cible_ops.dart';
+
+/// Written in the manifest of the backups (the version of pubspec.yaml).
+const appVersion = '1.1.0';
 
 enum Level { step, info, ok, warn, error, detail }
 
@@ -49,13 +56,16 @@ class Journal extends ChangeNotifier {
   void error(String t) => _add(Level.error, t);
   void detail(String t) => _add(Level.detail, t);
 
-  void progress(String t) {
+  /// What is being done now; [part]: how much of it, 0 to 1, when known.
+  double? part;
+  void progress(String t, [double? part]) {
     current = t;
+    this.part = part;
     notifyListeners();
   }
 
   void idle() {
-    current = null;
+    current = part = null;
     notifyListeners();
   }
 
@@ -147,6 +157,8 @@ List<SyncResult> syncResults(Object? tables) => [
     ];
 
 /// The result of a simulation, drawn by the Overview tab.
+Map<String, dynamic> _migrationsOf(Map<String, dynamic> plan) => ((plan['migrations'] as Map?) ?? {}).cast<String, dynamic>();
+
 class Report {
   Report({required this.target, required this.package, required this.plan, required this.status, DateTime? time}) : time = time ?? DateTime.now();
   final String target;
@@ -171,7 +183,7 @@ class Report {
   int get total => (plan['total'] as num?)?.toInt() ?? 0;
   bool get dbOk => plan['db_ok'] == true;
   bool get firstRelease => plan['first_release'] == true;
-  Map<String, dynamic> get _mig => ((plan['migrations'] as Map?) ?? {}).cast<String, dynamic>();
+  Map<String, dynamic> get _mig => _migrationsOf(plan);
   List<(String, String)> get migrations => [for (final m in (_mig['run'] as List? ?? [])) ('${(m as Map)['path']}', '${m['reason']}')];
   List<String> get baseline => ((_mig['baseline'] as List?) ?? []).map((x) => '$x').toList();
   bool get tracked => _mig['tracked'] == true;
@@ -217,12 +229,7 @@ class Operations {
   final AppSettings settings;
   final Journal log;
 
-  static String _mb(int bytes) => '${(bytes / 1048576).toStringAsFixed(1)} MB';
-  static String now() {
-    final d = DateTime.now();
-    String two(int n) => n.toString().padLeft(2, '0');
-    return '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}:${two(d.minute)}';
-  }
+  static String now() => dateTime(DateTime.now());
 
   /// Nothing is tried on a target that is not set up: a clear message instead of a connection error.
   static void _ready(Target t) {
@@ -296,6 +303,16 @@ class Operations {
         .replaceFirst('{{PRIVATE_DIR}}', dir);
   }
 
+  Future<void> _sendAgent(Sender s, Target t, String code) async {
+    final tmp = File(p.join(Store.work.path, 'agent-${t.id}.php'));
+    await tmp.writeAsString(code);
+    try {
+      await s.send(tmp, t.agentName, log.progress);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync();
+    }
+  }
+
   /// The agent in a file, to copy by hand into the project folder (USB key, remote desktop…): in [folder] when given
   /// (the one chosen by the user), else in the working folder. Its name is always the target's agent name: the app
   /// calls the agent by it.
@@ -314,13 +331,7 @@ class Operations {
       log.warn(tr('"Agent only": copy {path} by hand into the project folder of the target, then Test.', {'path': f.path}));
       return;
     }
-    final tmp = File(p.join(Store.work.path, 'agent-${t.id}.php'));
-    await tmp.writeAsString(await _agentCode(t));
-    try {
-      await _withSender(t, (x) => x.send(tmp, t.agentName, log.progress));
-    } finally {
-      if (tmp.existsSync()) tmp.deleteSync();
-    }
+    await _withSender(t, (x) async => _sendAgent(x, t, await _agentCode(t)));
     log.ok(tr('Agent placed: {url}', {'url': '${t.agentUrl}'}));
     await test(t);
   }
@@ -344,13 +355,7 @@ class Operations {
       }
       log.ok(tr('Agent of "{name}" updated to version {v}.', {'name': t.name, 'v': want}));
     } else if (s != null && s.canPlaceFiles) {
-      final tmp = File(p.join(Store.work.path, 'agent-${t.id}.php'));
-      await tmp.writeAsString(code);
-      try {
-        await s.send(tmp, t.agentName, log.progress);
-      } finally {
-        if (tmp.existsSync()) tmp.deleteSync();
-      }
+      await _sendAgent(s, t, code);
       log.ok(tr('Agent of "{name}" replaced by version {v}.', {'name': t.name, 'v': want}));
     } else {
       log.warn(t.transport == Transport.agentOnly
@@ -374,7 +379,7 @@ class Operations {
           throw AgentError('${r['message']}');
         }
         if (r['exists'] != true) return null;
-        if (r['too_big'] == true) throw AgentError(tr('{path} is too big to be shown ({mb} MB).', {'path': rel, 'mb': _mb((r['size'] as num).toInt())}));
+        if (r['too_big'] == true) throw AgentError(tr('{path} is too big to be shown ({mb} MB).', {'path': rel, 'mb': mb((r['size'] as num).toInt())}));
         return base64Decode('${r['base64']}');
       });
 
@@ -477,10 +482,9 @@ class Operations {
         final targetSql = '${(await a.require('schema_sql'))['sql'] ?? ''}';
         final target = Inventory.from(await a.require('inventory', options));
         final time = DateTime.now();
-        String two(int n) => n.toString().padLeft(2, '0');
         final dir = Directory(p.join(Store.work.path, 'reports'))..createSync(recursive: true);
         final page = File(p.join(dir.path,
-            '${t.name.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_')}-delta-${time.year}${two(time.month)}${two(time.day)}-${two(time.hour)}${two(time.minute)}${two(time.second)}.html'));
+            '${safeName(t.name)}-delta-${stamp(time, seconds: true)}.html'));
         await page.writeAsString(deltaSchemaPage(await rootBundle.loadString('assets/tools/delta-schema.html'),
             oldSql: targetSql, newSql: pcSql, title: tr('Structure: "{name}" → this PC', {'name': t.name}), server: target.server));
         final c = DbCompare(time: time, pc: pc, target: target, pcSql: pcSql, targetSql: targetSql, deltaPage: page);
@@ -514,7 +518,7 @@ class Operations {
       log.info(tr('{n} of {total} file(s) differ on the target: only they are sent.', {'n': only.length, 'total': scan.files.length}));
     }
     final f = await b.build(log.progress, scan: scan, only: only);
-    log.info(tr('Sending the package ({mb}) by {transport}…', {'mb': _mb(f.lengthSync()), 'transport': t.transport.label}));
+    log.info(tr('Sending the package ({mb}) by {transport}…', {'mb': mb(f.lengthSync()), 'transport': t.transport.label}));
     await s.deliver(a, f, p.basename(f.path), log.progress);
     log.ok(tr('Package received and checked by the target.'));
     return p.basename(f.path);
@@ -529,7 +533,7 @@ class Operations {
     } else {
       f = await _copyFrom(src.target!);
     }
-    log.info(tr('Sending the copy of {source} ({mb})…', {'source': src.label, 'mb': _mb(f.lengthSync())}));
+    log.info(tr('Sending the copy of {source} ({mb})…', {'source': src.label, 'mb': mb(f.lengthSync())}));
     final name = 'db-copy-${DateTime.now().millisecondsSinceEpoch}.sql.gz';
     await s.deliver(a, f, name, log.progress);
     log.ok(tr('Database copy received and checked by the target.'));
@@ -546,7 +550,7 @@ class Operations {
         final file = (b['files'] as List).first as String;
         final dest = File(p.join(Store.work.path, 'db-target-${DateTime.now().millisecondsSinceEpoch}.sql.gz'));
         await a.download(file, dest, log.progress);
-        log.ok(tr('Database of "{name}" downloaded ({mb}).', {'name': source.name, 'mb': _mb(dest.lengthSync())}));
+        log.ok(tr('Database of "{name}" downloaded ({mb}).', {'name': source.name, 'mb': mb(dest.lengthSync())}));
         return dest;
       });
 
@@ -561,7 +565,7 @@ class Operations {
       }
       if (l.length > 30) log.detail('  … ${l.length - 30}');
     }
-    final mig = ((plan['migrations'] as Map?) ?? {}).cast<String, dynamic>();
+    final mig = _migrationsOf(plan);
     final run = (mig['run'] as List? ?? []);
     if (plan['db_ok'] != true) {
       log.warn(tr('No database on the target: migrations and synced tables are skipped.'));
@@ -722,7 +726,7 @@ class Operations {
               log.ok(tr('Backup done on the target: {files}.', {'files': saved.join(', ')}));
             }
 
-            final mig = ((plan['migrations'] as Map?) ?? {}).cast<String, dynamic>();
+            final mig = _migrationsOf(plan);
             final run = [for (final m in (mig['run'] as List? ?? [])) '${(m as Map)['path']}'];
             final base = ((mig['baseline'] as List?) ?? []).map((x) => '$x').toList();
             if (dbOk && !parts.structure) {
@@ -935,7 +939,7 @@ class Operations {
                 log.detail(tr('{n} migration(s) recorded as applied (the copy is as recent as the local project).', {'n': m['marked']}));
               } else {
                 final plan = await a.require('plan', {'package': pkg});
-                final mig = ((plan['migrations'] as Map?) ?? {}).cast<String, dynamic>();
+                final mig = _migrationsOf(plan);
                 final run = [for (final m in (mig['run'] as List? ?? [])) '${(m as Map)['path']}'];
                 final m = await a.call('migrate', {'package': pkg, 'run': run, 'baseline': mig['baseline'] ?? []});
                 if (m['ok'] != true) throw AgentError('${m['message']}');
@@ -966,39 +970,6 @@ class Operations {
             }
             t.lastAction = tr('Database replaced {date}', {'date': now()});
           }));
-
-  Future<void> backup(Target t) => _with(t, (a) async {
-        log.step(tr('Backup of "{name}" (database and files), kept on the target', {'name': t.name}));
-        await _configure(a, t);
-        final st = await a.require('status');
-        final b = await a.loop('backup', {'db': (st['db'] as Map?)?['ok'] == true, 'files': true}, log.progress);
-        final f = (b['files'] as List).cast<String>();
-        final z = (b['sizes'] as List? ?? []).cast<num>();
-        for (var i = 0; i < f.length; i++) {
-          log.ok('${f[i]}${i < z.length ? ' (${_mb(z[i].toInt())})' : ''}');
-        }
-        log.info(tr('The 6 latest backups of each kind are kept on the target, in its private folder.'));
-      });
-
-  Future<List<Map<String, dynamic>>> backups(Target t) => _with(t, (a) async {
-        final l = await a.require('list');
-        return (l['files'] as List).cast<Map>().map((m) => m.cast<String, dynamic>()).where((m) => m['folder'] == 'backups').toList();
-      });
-
-  Future<void> restore(Target t, {String? db, String? files}) => _with(t, (a) async {
-        log.step(tr('Restoring "{name}"', {'name': t.name}));
-        if (db != null) {
-          log.info(tr('Database: {file}…', {'file': db}));
-          final i = await a.loop('import_db', {'file': db, 'folder': 'backups', 'replace': true}, log.progress);
-          log.ok(tr('Database restored: {tables} tables.', {'tables': i['tables']}));
-        }
-        if (files != null) {
-          log.info(tr('Files: {file}…', {'file': files}));
-          final r = await a.require('restore_files', {'file': files});
-          log.ok(tr('Files restored: {n}.', {'n': r['files']}));
-        }
-        t.lastAction = tr('Restored {date}', {'date': now()});
-      });
 }
 
 /// "table → rows" as the agent or the local database gives it (PHP sends an empty object as []).

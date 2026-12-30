@@ -1,5 +1,5 @@
-// Movement, kept short and quiet: cards that slide in, figures that count up, a loader while the app works, a check
-// that pops when a deployment is done. Nothing moves when Windows' "Animation effects" are off.
+// Movement, kept short and quiet: content that fades in, a loader while the app works, a check when a deployment is
+// done. Nothing moves when Windows' "Animation effects" are off.
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -9,26 +9,23 @@ import 'theme.dart';
 
 bool _still(BuildContext context) => MediaQuery.maybeDisableAnimationsOf(context) ?? false;
 
-/// Fades and slides its child in, after [index] × 60 ms (at most 420 ms).
+/// Fades and rises its child in, once.
 class Appear extends StatefulWidget {
-  const Appear({super.key, required this.child, this.index = 0, this.dy = 14});
+  const Appear({super.key, required this.child, this.dy = 6});
   final Widget child;
-  final int index;
   final double dy;
   @override
   State<Appear> createState() => _AppearState();
 }
 
 class _AppearState extends State<Appear> with SingleTickerProviderStateMixin {
-  late final c = AnimationController(vsync: this, duration: const Duration(milliseconds: 380));
+  late final c = AnimationController(vsync: this, duration: const Duration(milliseconds: 180));
   late final a = CurvedAnimation(parent: c, curve: Curves.easeOutCubic);
 
   @override
   void initState() {
     super.initState();
-    Future.delayed(Duration(milliseconds: min(widget.index * 60, 420)), () {
-      if (mounted) c.forward();
-    });
+    c.forward();
   }
 
   @override
@@ -51,24 +48,6 @@ class _AppearState extends State<Appear> with SingleTickerProviderStateMixin {
   }
 }
 
-/// A figure that counts up to its value ("1 364"); text that is not a number is shown as it is.
-class CountUp extends StatelessWidget {
-  const CountUp(this.value, {super.key, required this.style});
-  final String value;
-  final TextStyle style;
-  @override
-  Widget build(BuildContext context) {
-    final n = int.tryParse(value.replaceAll(' ', ''));
-    if (n == null || n == 0 || _still(context)) return Text(value, style: style);
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: n.toDouble()),
-      duration: Duration(milliseconds: 500 + min(n, 400)),
-      curve: Curves.easeOutCubic,
-      builder: (_, v, _) => Text(fmtInt(v.round()), style: style),
-    );
-  }
-}
-
 /// A check (or a cross) that pops in.
 class PopIn extends StatelessWidget {
   const PopIn({super.key, required this.child});
@@ -78,10 +57,10 @@ class PopIn extends StatelessWidget {
     if (_still(context)) return child;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
-      duration: const Duration(milliseconds: 650),
-      curve: Curves.elasticOut,
+      duration: const Duration(milliseconds: 180),
+      curve: Curves.easeOutCubic,
       child: child,
-      builder: (_, v, child) => Transform.scale(scale: .4 + .6 * v, child: Opacity(opacity: v.clamp(0, 1), child: child)),
+      builder: (_, v, child) => Transform.scale(scale: .8 + .2 * v, child: Opacity(opacity: v.clamp(0, 1), child: child)),
     );
   }
 }

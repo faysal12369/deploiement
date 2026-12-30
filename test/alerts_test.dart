@@ -16,7 +16,9 @@ import 'package:deploiement/operations.dart';
 import 'package:deploiement/theme.dart';
 import 'package:deploiement/watch.dart';
 
-const targetDir = r'C:\xampp8\htdocs\ALERTS_TEST';
+import 'support.dart';
+
+final targetDir = '$htdocs\\ALERTS_TEST';
 
 /// The emails received: (from, to, raw message).
 class FakeSmtp {

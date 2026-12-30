@@ -1,7 +1,7 @@
-// The look: a navy side panel, a cool light page, white cards with a soft border, figures you read at a glance. Blue
-// is the colour of action and selection (Deploy, Save, the page you are on, links); elsewhere colour carries a
-// meaning: green added / online, amber changed / to check, red removed / failed. Segoe UI for text, Bahnschrift
-// (Windows' DIN) for figures and small capitals, Cascadia Mono for paths and data. Light or dark like Windows.
+// The look: a navy side panel, a neutral page, plain white panels, like a delivery note. Blue is the colour of action
+// and links (Deploy, Save); elsewhere colour carries a meaning: green added / online, amber changed / to check, red
+// removed / failed. Segoe UI for text, Bahnschrift (Windows' DIN) for figures and column heads, Cascadia Mono for
+// paths and data. Light or dark like Windows. No shadow, no gradient, no capitals.
 import 'package:flutter/material.dart';
 
 const sans = 'Segoe UI';
@@ -42,14 +42,14 @@ class Palette extends ThemeExtension<Palette> {
   final Color sideInk, sideMuted; // text on the side panel
 
   static const light = Palette(
-    bg: Color(0xFFF1F5F9),
+    bg: Color(0xFFF5F6F8),
     panel: Color(0xFF0F2342),
     surface: Color(0xFFFFFFFF),
-    sunken: Color(0xFFF8FAFC),
-    ink: Color(0xFF0F172A),
-    muted: Color(0xFF475569),
-    faint: Color(0xFF94A3B8),
-    rule: Color(0xFFE2E8F0),
+    sunken: Color(0xFFF8F9FB),
+    ink: Color(0xFF17202E),
+    muted: Color(0xFF515C6B),
+    faint: Color(0xFF7F8A99),
+    rule: Color(0xFFE3E6EB),
     field: Color(0xFFCBD5E1),
     strong: Color(0xFFCBD5E1),
     accent: Color(0xFF1D63ED),
@@ -58,29 +58,29 @@ class Palette extends ThemeExtension<Palette> {
     changed: Color(0xFFB45309),
     removed: Color(0xFFDC2626),
     hover: Color(0x0A0F172A),
-    selected: Color(0xFF1D63ED),
+    selected: Color(0x1FFFFFFF),
     sideInk: Color(0xFFF1F5F9),
     sideMuted: Color(0xFF94A3B8),
   );
 
   static const dark = Palette(
-    bg: Color(0xFF0B1220),
-    panel: Color(0xFF0A1830),
-    surface: Color(0xFF111A2E),
-    sunken: Color(0xFF0E1628),
+    bg: Color(0xFF12161C),
+    panel: Color(0xFF0C1626),
+    surface: Color(0xFF1A1F27),
+    sunken: Color(0xFF161B22),
     ink: Color(0xFFE2E8F0),
     muted: Color(0xFF94A3B8),
-    faint: Color(0xFF64748B),
-    rule: Color(0xFF1E2A44),
-    field: Color(0xFF334155),
-    strong: Color(0xFF334155),
+    faint: Color(0xFF7C8797),
+    rule: Color(0xFF2A313C),
+    field: Color(0xFF3B4452),
+    strong: Color(0xFF3B4452),
     accent: Color(0xFF4C8DF6),
     onAccent: Color(0xFFFFFFFF),
     added: Color(0xFF4ADE80),
     changed: Color(0xFFFBBF24),
     removed: Color(0xFFF87171),
     hover: Color(0x0FE2E8F0),
-    selected: Color(0xFF1D63ED),
+    selected: Color(0x1FFFFFFF),
     sideInk: Color(0xFFE2E8F0),
     sideMuted: Color(0xFF8DA2C0),
   );
@@ -100,20 +100,19 @@ class Ty {
   factory Ty.of(BuildContext context) => Ty(Palette.of(context));
   final Palette p;
 
-  static TextStyle _din(double size, FontWeight w, Color c, {double spacing = 0, double height = 1.25}) => TextStyle(
+  static TextStyle _din(double size, FontWeight w, Color c, {double height = 1.25}) => TextStyle(
         fontFamily: din,
         fontFamilyFallback: const [sans],
         fontSize: size,
         fontWeight: w,
         fontVariations: [FontVariation.weight(w.value.toDouble())],
         fontFeatures: const [FontFeature.tabularFigures()],
-        letterSpacing: spacing,
         height: height,
         color: c,
       );
 
   /// Page titles.
-  TextStyle get display => TextStyle(fontFamily: sans, fontSize: 26, fontWeight: FontWeight.w600, height: 1.15, letterSpacing: -.2, color: p.ink);
+  TextStyle get display => TextStyle(fontFamily: sans, fontSize: 24, fontWeight: FontWeight.w600, height: 1.2, color: p.ink);
 
   /// Dialog titles, the first line of a report.
   TextStyle get title => TextStyle(fontFamily: sans, fontSize: 19, fontWeight: FontWeight.w600, height: 1.25, color: p.ink);
@@ -122,10 +121,10 @@ class Ty {
   TextStyle get cardTitle => TextStyle(fontFamily: sans, fontSize: 15, fontWeight: FontWeight.w600, height: 1.3, color: p.ink);
 
   /// The big figure of a tile.
-  TextStyle bigFigure({Color? color}) => _din(32, FontWeight.w600, color ?? p.ink, height: 1.05);
+  TextStyle bigFigure({Color? color}) => _din(28, FontWeight.w500, color ?? p.ink, height: 1.1);
 
-  /// Small capitals over sections and table columns (the text is upper-cased by the caller).
-  TextStyle caps({Color? color}) => _din(11.5, FontWeight.w600, color ?? p.muted, spacing: 1.1);
+  /// Column heads, labels of facts, small buttons.
+  TextStyle head({Color? color}) => TextStyle(fontFamily: sans, fontSize: 12.5, fontWeight: FontWeight.w600, height: 1.3, color: color ?? p.muted);
 
   /// Buttons.
   TextStyle get button => TextStyle(fontFamily: sans, fontSize: 13.5, fontWeight: FontWeight.w600, height: 1, color: p.ink);
@@ -142,15 +141,11 @@ class Ty {
       TextStyle(fontFamily: monoFont, fontFamilyFallback: monoFallback, fontSize: size, color: color ?? p.ink, fontWeight: weight, height: 1.55);
 }
 
-/// Kept for the pages that still call it with a context.
-TextStyle monoStyle(BuildContext context, {double size = 12.5, Color? color, FontWeight weight = FontWeight.w400}) =>
-    Ty.of(context).mono(size: size, color: color, weight: weight);
-
 ThemeData buildTheme(Brightness b) {
   final p = b == Brightness.light ? Palette.light : Palette.dark;
   final ty = Ty(p);
-  final square = RoundedRectangleBorder(borderRadius: BorderRadius.circular(8));
-  final outline = OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: p.field));
+  final square = RoundedRectangleBorder(borderRadius: BorderRadius.circular(6));
+  final outline = OutlineInputBorder(borderRadius: BorderRadius.circular(6), borderSide: BorderSide(color: p.field));
   final base = ThemeData(brightness: b, useMaterial3: true, fontFamily: sans);
   return base.copyWith(
     colorScheme: ColorScheme(

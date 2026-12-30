@@ -102,10 +102,19 @@ class Target {
     List<TargetFile>? files,
     this.lastAction = '',
     this.cloneOf = '',
+    this.environment = '',
+    List<String>? backupExclude,
   })  : agentName = agentName ?? 'deploy-agent-${randomHex(6)}.php',
         token = token ?? randomHex(32),
         db = db ?? DbSettings(host: 'localhost', user: ''),
-        files = files ?? [];
+        files = files ?? [],
+        backupExclude = backupExclude ?? [...defaultBackupExclude];
+
+  /// Never worth keeping in a backup: rebuilt by the site itself.
+  static const defaultBackupExclude = [
+    '/cache/', '/tmp/', '/temp/', '/node_modules/', '/storage/framework/cache/', '/storage/framework/sessions/', '/storage/framework/views/',
+    '/storage/logs/', '/var/cache/', '/var/log/', '/wp-content/cache/', '*.log', '*.tmp', '.DS_Store', 'Thumbs.db', //
+  ];
 
   factory Target.create() => Target(id: randomHex(8));
 
@@ -125,6 +134,17 @@ class Target {
   List<TargetFile> files;
   String lastAction;
   String cloneOf; // name of the target this one is a copy of (a clone on this PC), '' otherwise
+  String environment; // production | staging | test | development, '' = not said
+  List<String> backupExclude; // files left out of the backups brought to this PC
+
+  static const environments = ['production', 'staging', 'test', 'development'];
+  static String environmentLabel(String e) => switch (e) {
+        'production' => tr('Production'),
+        'staging' => tr('Staging'),
+        'test' => tr('Test'),
+        'development' => tr('Development'),
+        _ => tr('Not specified'),
+      };
 
   String get baseUrl => folderUrl(url);
 
@@ -136,6 +156,9 @@ class Target {
     if (page != null) u = page[1]!;
     return u.replaceAll(RegExp(r'/+$'), '');
   }
+
+  /// Opens the site in the browser of this PC.
+  void open() => Process.start('rundll32', ['url.dll,FileProtocolHandler', '$baseUrl/']);
   bool get hasUrl => RegExp(r'^https?://[^/\s]+').hasMatch(url.trim());
 
   /// What must still be filled in before the app can reach this target (empty: ready).
@@ -159,6 +182,7 @@ class Target {
         'agentName': agentName, 'token': secrets ? Secret.encrypt(token) : '',
         'db': secrets ? db.toJson() : (db.toJson()..['pass'] = ''),
         'files': files.map((f) => f.toJson()).toList(), 'lastAction': lastAction, 'cloneOf': cloneOf,
+        'environment': environment, 'backupExclude': backupExclude,
       };
 
   factory Target.fromJson(Map<String, dynamic> j) {
@@ -180,6 +204,8 @@ class Target {
       files: ((j['files'] as List?) ?? []).map((f) => TargetFile.fromJson((f as Map).cast<String, dynamic>())).toList(),
       lastAction: j['lastAction'] as String? ?? '',
       cloneOf: j['cloneOf'] as String? ?? '',
+      environment: j['environment'] as String? ?? '',
+      backupExclude: (j['backupExclude'] as List?)?.map((x) => '$x').toList(),
     );
   }
 
@@ -286,12 +312,14 @@ class Project {
 class AppSettings {
   String language = 'en'; // en | fr
   String phpPath = ''; // empty: auto-detected
+  String backupFolder = ''; // where the backups of the targets are kept on this PC; empty: Store.backups
   final alerts = AlertSettings();
 
-  Map<String, dynamic> toJson() => {'language': language, 'phpPath': phpPath, 'alerts': alerts.toJson()};
+  Map<String, dynamic> toJson() => {'language': language, 'phpPath': phpPath, 'backupFolder': backupFolder, 'alerts': alerts.toJson()};
   void read(Map<String, dynamic> j) {
     language = j['language'] as String? ?? language;
     phpPath = j['phpPath'] as String? ?? '';
+    backupFolder = j['backupFolder'] as String? ?? '';
     alerts.read((j['alerts'] as Map?)?.cast<String, dynamic>() ?? {});
   }
 }
@@ -350,6 +378,11 @@ class AlertSettings {
 }
 
 class Store {
+  /// The private and the public edition keep their settings, copies and backups apart: each has its own folder name,
+  /// and the public one never takes over by itself settings it did not write (their targets are real servers).
+  static const appFolder = 'Deploiement Public';
+  static const takesOver = false;
+
   /// Tests keep their settings in a folder of their own, never in the real one.
   static String? testFolder;
   static String get folder => testFolder ?? _folder;
@@ -358,7 +391,7 @@ class Store {
   /// (D:\Deploiement\settings), so that every way of starting it sees the same projects — %APPDATA% can be redirected
   /// (a program started from another packaged app, like Claude, writes into that app's own copy of %APPDATA%).
   /// %APPDATA%\Deploiement when the program folder cannot be written (Program Files), or in development.
-  /// The first time, the most recent settings found on this PC are taken over (former folders, former name
+  /// The first time, the most recent settings found on this PC are taken over, or only offered: see [takesOver] (former folders, former name
   /// "PHP Deploy", redirected copies): keys stay readable, Windows ties them to this account, not to a folder.
   static final String _folder = _settingsFolder();
   static String _settingsFolder() {
@@ -376,7 +409,7 @@ class Store {
         next = d;
       } catch (_) {}
     }
-    final now = next ?? Directory(p.join(appData, 'Deploiement'));
+    final now = next ?? Directory(p.join(appData, appFolder));
     if (!File(p.join(now.path, 'config.json')).existsSync()) {
       try {
         final places = [
@@ -391,43 +424,59 @@ class Store {
           final c = File(p.join(d, 'config.json'));
           if (d != now.path && c.existsSync() && (best == null || c.lastModifiedSync().isAfter(best.lastModifiedSync()))) best = c;
         }
-        if (best != null) {
-          now.createSync(recursive: true);
-          for (final f in best.parent.listSync().whereType<File>()) {
-            f.copySync(p.join(now.path, p.basename(f.path)));
-          }
+        if (best != null && takesOver) {
+          _copySettings(best.parent, now);
+        } else {
+          former = best?.parent;
         }
       } catch (_) {}
     }
     return now.path;
   }
+
+  /// Settings of another installation found on this PC and not taken over: the first page offers it.
+  static Directory? former;
+
+  static void _copySettings(Directory from, Directory to) {
+    to.createSync(recursive: true);
+    for (final f in from.listSync().whereType<File>()) {
+      f.copySync(p.join(to.path, p.basename(f.path)));
+    }
+  }
+
+  /// The user asked for it. Copied: the other installation keeps its own.
+  static void takeOverFormer() {
+    if (former != null) _copySettings(former!, Directory(folder));
+    former = null;
+  }
+
   static File get _file => File(p.join(folder, 'config.json'));
 
   /// Working folder (built packages, database copies, agents saved to a file): next to the installed program when it
   /// can be written, else %LOCALAPPDATA%\Deploiement\work — 19/11/2026: the program in a folder Windows protects
   /// (Program Files, a protected Desktop or Documents) could not write there, and "Save the agent" did nothing.
   /// In development: the source folder.
-  static Directory get work {
-    final d = Directory(_workPath ??= _workFolder());
-    d.createSync(recursive: true);
-    return d;
-  }
-
+  static Directory get work => Directory(_workPath ??= _beside('work'))..createSync(recursive: true);
   static String? _workPath;
-  static String _workFolder() {
+
+  /// The backups of the targets on this PC, when the settings do not say another folder.
+  static String get backups => testFolder != null ? p.join(testFolder!, 'backups') : _backupsPath ??= _beside('backups');
+  static String? _backupsPath;
+
+  static String _beside(String name) {
     final exe = File(Platform.resolvedExecutable);
     final installed = p.basename(exe.path).toLowerCase() == 'deploiement.exe' && !exe.path.contains(r'\build\');
     final local = Platform.environment['LOCALAPPDATA'] ?? Platform.environment['APPDATA'] ?? Directory.systemTemp.path;
-    for (final base in [installed ? exe.parent.path : Directory.current.path, p.join(local, 'Deploiement')]) {
+    for (final base in [installed ? exe.parent.path : Directory.current.path, p.join(local, appFolder)]) {
       try {
-        final d = Directory(p.join(base, 'work'))..createSync(recursive: true);
+        final d = Directory(p.join(base, name))..createSync(recursive: true);
         File(p.join(d.path, '.write-test'))
           ..writeAsStringSync('ok')
           ..deleteSync();
         return d.path;
       } catch (_) {}
     }
-    return p.join(Directory.systemTemp.path, 'Deploiement', 'work');
+    return p.join(Directory.systemTemp.path, appFolder, name);
   }
 
   static (AppSettings, List<Project>) load() {

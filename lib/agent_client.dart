@@ -19,10 +19,21 @@ class AgentError implements Exception {
 
 typedef Progress = void Function(String text);
 
+/// The user stopped a long operation (offered only where stopping is safe: nothing on the target is being changed).
+class Cancelled extends AgentError {
+  Cancelled() : super(tr('Stopped.'));
+}
+
 class AgentClient {
   AgentClient(this.target);
   final Target target;
   final _http = http.Client();
+
+  /// Set by the "Stop" button: asked between two steps of a long operation.
+  static bool cancelled = false;
+  static void _checkStop() {
+    if (cancelled) throw Cancelled();
+  }
 
   void close() => _http.close();
 
@@ -83,10 +94,11 @@ class AgentClient {
   /// A long action, resumed step by step ("state") until "done". A step cut on the way is asked again (5 times at
   /// most): the agent keeps where it is between steps (18/11/2026: "Connection closed before full header was
   /// received" in the middle of 178 000 rows of stock, nothing in the server's logs).
-  Future<Map<String, dynamic>> loop(String action, Map<String, dynamic> params, Progress progress) async {
+  Future<Map<String, dynamic>> loop(String action, Map<String, dynamic> params, Progress progress, {void Function(Map<String, dynamic> step)? onStep}) async {
     dynamic state;
     var cuts = 0;
-    for (var i = 0; i < 3000; i++) {
+    for (var i = 0; i < 200000; i++) {
+      _checkStop();
       final Map<String, dynamic> j;
       try {
         j = await require(action, {...params, 'state': state});
@@ -99,18 +111,23 @@ class AgentClient {
       cuts = 0;
       if (j['done'] == true) return j;
       state = j['state'];
-      if (j['progress'] != null) progress('${j['progress']}');
+      if (onStep != null && j['step'] is Map) {
+        onStep((j['step'] as Map).cast<String, dynamic>());
+      } else if (j['progress'] != null) {
+        progress('${j['progress']}');
+      }
     }
     throw AgentError(tr('The action "{action}" never finishes.', {'action': action}));
   }
 
   /// Sends a file in 2 MB chunks into the agent's packages folder ("Agent only" targets).
-  Future<void> upload(File f, String name, Progress progress) async {
+  Future<void> upload(File f, String name, Progress progress, {void Function(int done, int total)? onBytes}) async {
     final total = await f.length();
     final rf = await f.open();
     var off = 0;
     try {
       while (off < total) {
+        _checkStop();
         final chunk = await rf.read(2 * 1024 * 1024);
         final r = await _http
             .post(_uri('upload', {'name': name, 'offset': '$off'}),
@@ -119,7 +136,7 @@ class AgentClient {
         final j = _read(r);
         if (j['ok'] != true) throw AgentError((j['message'] as String?) ?? tr('Upload refused.'));
         off += chunk.length;
-        progress('$name: ${(100 * off / total).round()} %');
+        onBytes != null ? onBytes(off, total) : progress('$name: ${(100 * off / total).round()} %');
       }
     } finally {
       await rf.close();
@@ -133,24 +150,39 @@ class AgentClient {
     await require('upload_done', {'name': name, 'sha256': '$h'});
   }
 
-  /// Brings a backup of the target to this PC (to copy its database to another target).
-  Future<void> download(String file, File dest, Progress progress) async {
+  /// Brings a file of the target to this PC in 4 MB pieces: a backup, an export ([params]: its job) or a file of the
+  /// project ([action] "fs_download"). A piece cut on the way is asked again.
+  Future<void> download(String file, File dest, Progress progress,
+      {String action = 'download', Map<String, dynamic> params = const {'folder': 'backups'}, void Function(int done, int total)? onBytes}) async {
+    await dest.parent.create(recursive: true);
     final out = dest.openWrite();
-    var off = 0;
+    var off = 0, cuts = 0;
     int? total;
     try {
       while (total == null || off < total) {
-        final r = await _http
-            .post(_uri('download'),
-                headers: {'X-Deploy-Token': target.token, 'Content-Type': 'application/json'},
-                body: jsonEncode({'file': file, 'folder': 'backups', 'offset': off, 'length': 4 * 1024 * 1024}))
-            .timeout(const Duration(minutes: 5));
-        if (r.statusCode != 200 || r.headers['x-deploy-total'] == null) _read(r);
+        _checkStop();
+        final http.Response r;
+        try {
+          r = await _http
+              .post(_uri(action),
+                  headers: {'X-Deploy-Token': target.token, 'Content-Type': 'application/json'},
+                  body: jsonEncode({'file': file, ...params, 'offset': off, 'length': 4 * 1024 * 1024}))
+              .timeout(const Duration(minutes: 5));
+        } catch (e) {
+          if (!cut(e) && e is! SocketException || ++cuts > 5) rethrow;
+          await Future.delayed(Duration(seconds: 2 * cuts));
+          continue;
+        }
+        cuts = 0;
+        if (r.statusCode != 200 || r.headers['x-deploy-total'] == null) {
+          final j = _read(r);
+          throw AgentError('${j['message'] ?? tr('Download interrupted.')}', response: j);
+        }
         total = int.parse(r.headers['x-deploy-total']!);
         if (r.bodyBytes.isEmpty && off < total) throw AgentError(tr('Download interrupted.'));
         out.add(r.bodyBytes);
         off += r.bodyBytes.length;
-        progress('$file: ${total == 0 ? 100 : (100 * off / total).round()} %');
+        onBytes != null ? onBytes(off, total) : progress('$file: ${total == 0 ? 100 : (100 * off / total).round()} %');
       }
     } finally {
       await out.close();
