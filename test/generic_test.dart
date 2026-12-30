@@ -291,7 +291,8 @@ foreach ($pdo->query('SELECT p.sku, p.name, c.name AS cat FROM products p JOIN c
       }
 
       /// An operation running: [steps] = (text of the current step, a line done after it) per group of frames.
-      Future<void> working(String name, String title, List<(String, String?)> steps, {int perStep = 3}) async {
+      /// [stages]: the stage of each step; bytes are shown going while it is [Stage.send].
+      Future<void> working(String name, String title, List<(String, String?)> steps, {int perStep = 3, List<Stage> stages = const []}) async {
         final a = state('t:local')..reports.clear();
         a
           ..busy = true
@@ -299,13 +300,21 @@ foreach ($pdo->query('SELECT p.sku, p.name, c.name AS cat FROM products p JOIN c
           ..busySince = DateTime.now().subtract(const Duration(seconds: 2))
           ..activityOpen = false;
         a.journal.step(title);
+        if (stages.isNotEmpty) a.journal.plan(const [Stage.prepare, Stage.send, Stage.backup, Stage.database, Stage.files, Stage.data, Stage.check]);
         tester.view.physicalSize = const Size(1440, 900);
         await tester.pumpWidget(DeploiementApp(a, key: UniqueKey(), themeMode: ThemeMode.light));
         await tester.pump(const Duration(milliseconds: 600));
         var n = 0;
-        for (final (now, done) in steps) {
+        for (final (k, (now, done)) in steps.indexed) {
+          if (stages.isNotEmpty) a.journal.at(stages[k]);
           a.journal.progress(now);
           for (var i = 0; i < perStep; i++) {
+            if (stages.isNotEmpty && stages[k] == Stage.send) {
+              const total = 48213344;
+              a.journal.sending(tr('Package'), 0, total);
+              a.journal.sending(tr('Package'), total * (3 * i + 2) ~/ 9, total);
+              a.journal.transfer!.told = a.journal.transfer!.since.add(Duration(seconds: 3 * i + 2));
+            }
             await tester.pump(const Duration(milliseconds: 120));
             await frame('${name}_${(++n).toString().padLeft(2, '0')}');
           }
@@ -366,11 +375,12 @@ foreach ($pdo->query('SELECT p.sku, p.name, c.name AS cat FROM products p JOIN c
       await working(
           '15_deploying',
           tr('Deploying "{project}" to "{target}": files, migrations, synced tables — the target keeps its data', {'project': 'demo-shop', 'target': 'staging'}), [
+        (tr('Sending the package ({mb}) by {transport}…', {'mb': '46.0 MB', 'transport': via}), tr('Package received and checked by the target.')),
         (tr('Backup of the target database and files…'), tr('Backup done on the target: {files}.', {'files': 'db-20261115.sql.gz, files-20261115.zip'})),
         (tr('Migrations to run: {n}.', {'n': 1}), tr('{n} migration(s) run.', {'n': 1})),
         (tr('Writing the files…'), tr('{written} file(s) written, {removed} removed, {same} already up to date.', {'written': 2, 'removed': 1, 'same': 2})),
         (tr('Rows of the synced tables…'), null),
-      ]);
+      ], stages: const [Stage.send, Stage.backup, Stage.database, Stage.files, Stage.data]);
       final earlier = DeployResult.fromJson({...deployed.toJson(), 'time': '2026-11-10T16:20:00'});
       await open(state('t:local')
         ..reports.clear()

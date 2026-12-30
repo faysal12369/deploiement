@@ -81,7 +81,7 @@ class _ProjectPageState extends State<ProjectPage> with AutoSave {
   }
 
   Future<void> _browse() async {
-    final d = await pickFolder(initial: c['folder']!.text.trim());
+    final d = await pickFolder(initial: c['folder']!.text.trim(), title: tr('Choose the folder of your project on this PC'));
     if (d == null) return;
     setState(() {
       c['folder']!.text = d;
@@ -412,7 +412,8 @@ class _GitBlockState extends State<_GitBlock> {
 /// "New project": its folder is chosen first; the name and the migrations folder come from it. Cancel: nothing created.
 Future<void> newProject(AppState app) async {
   if (app.busy) return;
-  final d = await pickFolder(title: tr('Choose the folder of your project on this PC'));
+  final last = app.projects.map((x) => x.folder.trim()).where((x) => x.isNotEmpty).lastOrNull; // projects often sit side by side
+  final d = await pickFolder(initial: last == null ? null : File(last).parent.path, title: tr('Choose the folder of your project on this PC'));
   if (d == null) return;
   final p = Project.create()
     ..folder = d

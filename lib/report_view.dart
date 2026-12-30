@@ -17,6 +17,7 @@ import 'pickers.dart';
 import 'report_files.dart';
 import 'report_html.dart';
 import 'results.dart';
+import 'site_config.dart';
 import 'table_view.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -164,7 +165,10 @@ class _ReportViewState extends State<ReportView> {
         child: files == 0
             ? none(tr('No file to send.'))
             : ReportFiles(r,
-                own: {for (final f in widget.target.files) f.remote.trim().replaceAll('\\', '/').replaceAll(RegExp(r'^/+'), '')},
+                own: {
+                  for (final f in widget.target.files) SiteConfig.clean(f.remote),
+                  if (widget.target.db.isSet && widget.target.siteConfig.isNotEmpty) SiteConfig.clean(widget.target.siteConfig),
+                },
                 onOpen: (path, kind) => showFileDiff(context, widget.app.settings, widget.project, widget.target, path, kind)),
       ),
       // DATABASE

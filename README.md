@@ -25,12 +25,16 @@ Now a deployment is: **Simulate** (see exactly what would change), then **Deploy
 - **Data** — for the tables you choose, rows are added or updated, never deleted. Rows are matched by a key
   (a unique index), never by their id; links to other tables are translated by the key of the row they point at.
   Big tables go step by step, and a cut connection resumes where it stopped.
-- **Safety** — a simulation first, a backup of the server's database and files before every deployment, and the
-  *Backups* tab of the target to go back.
+- **Database settings typed in the app** — in the settings of a target; ticked, the app also writes them in the site's own
+  config file (`.env`, `wp-config.php`, `config/*.php`…) in the copy it sends. The file on your PC never changes, and no
+  config has to be prepared for each server.
+- **Safety** — a simulation first, a backup of the server's database and files before every deployment, also saved on your
+  PC as one ZIP (if that ZIP fails, nothing is deployed), and the *Backups* tab of the target to go back.
 - **Backups of a target** — its whole database (`.sql`), or its database and its files (`.zip`), exported to your PC
   and restored on this target or another one. See below.
-- **Files of a target** — like the Windows Explorer: folders, search, sorting, multiple selection, drag and drop
-  (also from the Explorer), send, download, rename, move, a bin.
+- **Files of a target** — your PC on the left, the server on the right, in the same folder, with a mark on what differs.
+  Send or bring files with the arrows or by dragging them. Folders, search, sorting, multiple selection, rename, move, a
+  bin; a file replaced on your PC goes to the Recycle Bin.
 - **Transports** — FTP, FTPES, FTPS, SFTP, a Windows folder or network share, or an agent placed by hand.
 - **More** — compare the databases of your PC and a server, run SQL on a server, clone a server to your PC,
   install a project on an empty server, send the code to a GitHub branch after a deployment, e-mail alerts when a
@@ -65,7 +69,7 @@ The backup is that of the **target** (the site: its database and its files), nev
 
 <p align="center">
 <img src="docs/screenshots/23_restore.png" width="420" alt="What a restoration would change">
-<img src="docs/screenshots/22_files.png" width="420" alt="The files of a target">
+<img src="docs/screenshots/22_files.png" width="420" alt="The files of this PC next to those of the target">
 </p>
 
 ## Video guide
@@ -104,8 +108,10 @@ The video guide is made from the screens of `test/generic_test.dart`, see [`tool
 
 <p align="center">
 <img src="docs/screenshots/02_overview.png" width="420" alt="Overview">
+<img src="docs/screenshots/15_sending.png" width="420" alt="A deployment under way: stages, size, speed, time left">
 <img src="docs/screenshots/16_result.png" width="420" alt="Result of a deployment">
 <img src="docs/screenshots/20_dark.png" width="420" alt="Dark theme">
+<img src="docs/screenshots/24_settings.png" width="420" alt="Settings of a target: sending the files, database, config file of the site">
 </p>
 
 ---
@@ -118,7 +124,9 @@ Une simulation montre d'abord tout ce qui changerait (fichiers, migrations, stru
 puis **Déployer** l'envoie. Pour chaque table : sa structure seule, ou aussi ses données (lignes ajoutées ou mises à
 jour, jamais supprimées, reconnues par leur clé, jamais par leur id). L'onglet **Sauvegardes** d'une cible exporte sa
 base (`.sql`) ou sa base et ses fichiers (`.zip`) sur votre PC et les restaure, avec contrôle, aperçu, point de reprise et
-annulation ; l'onglet **Fichiers** montre ses fichiers comme l'Explorateur Windows. Vidéo : [français](docs/guide-fr.mp4).
+annulation ; l'onglet **Fichiers** montre ce PC et la cible côte à côte. Les paramètres de la base se tapent dans les
+réglages de la cible : l'appli peut les écrire elle-même dans le fichier de config du site. Avant chaque déploiement, la
+version en ligne est aussi enregistrée sur votre PC en un seul ZIP. Vidéo : [français](docs/guide-fr.mp4).
 Pour essayer : [`example/`](example).
 
 ## License

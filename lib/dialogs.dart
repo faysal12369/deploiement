@@ -278,9 +278,9 @@ void applyTableChoice(Project pr, Map<String, ({bool structure, bool data})> cho
 /// [gitBranch]: the GitHub branch of the project ('' when it is not linked).
 /// [parts]: the boxes as they were left before "Simulate with this choice" (18/11/2026: "Données" unticked came back
 /// ticked after the new simulation, and the rows went to the server); all ticked when null.
-Future<DeployChoice?> confirmDeploy(BuildContext context, Target t, Report r, {String gitBranch = '', Project? project, DeployParts? parts}) {
+Future<DeployChoice?> confirmDeploy(BuildContext context, Target t, Report r, {String gitBranch = '', Project? project, DeployParts? parts, String lastZip = ''}) {
   final canStructure = r.dbOk, canData = r.dbOk && r.sync.isNotEmpty, canGit = gitBranch.isNotEmpty;
-  var files = parts?.files ?? true, structure = parts?.structure ?? true, data = parts?.data ?? true, github = canGit && (parts?.github ?? true);
+  var files = parts?.files ?? true, structure = parts?.structure ?? true, data = parts?.data ?? true, github = canGit && (parts?.github ?? true), zip = parts?.zip ?? t.zipBefore;
   // "Data" unticked: no table sends its data, whatever its own box says (its choice stays in the list for later)
   bool dataOn() => !canData || data;
   final candidates = project == null ? const <TableCandidate>[] : tableCandidates(project, r);
@@ -425,7 +425,17 @@ Future<DeployChoice?> confirmDeploy(BuildContext context, Target t, Report r, {S
             ),
         ],
         const SizedBox(height: 14),
-        Text(files ? tr('First: backup of the target database and files.') : tr('First: backup of the target database.'), style: ty.small),
+        Text(tr('Before the update:'), style: ty.label),
+        const SizedBox(height: 6),
+        CheckLine(
+          tr('Backup on this PC: files and database (one ZIP)'),
+          key: const ValueKey('part-zip'),
+          value: zip,
+          onChanged: (v) => set(() => zip = v),
+          help: '${tr('The version online today: its files, the kept ones and uploads too, and its database. Files that hold passwords (.env…) are not put in it. If it fails, nothing is deployed.')}${lastZip.isEmpty ? '' : ' ${tr('Last one: {what}.', {'what': lastZip})}'}',
+        ),
+        const SizedBox(height: 8),
+        Text(files ? tr('The target also keeps its own quick backup of its database and files.') : tr('The target also keeps its own quick backup of its database.'), style: ty.small),
         Text(tr('Everything else on the target (its data, uploads, kept files) stays as it is.'), style: ty.small),
       ]);
     },
@@ -436,10 +446,10 @@ Future<DeployChoice?> confirmDeploy(BuildContext context, Target t, Report r, {S
         // a part that cannot be deployed (no database, no synced table) stays "chosen": there is nothing to do for it
         onPressed: tablesChanged()
             // the boxes as they are: the dialog after the new simulation shows them again
-            ? () => Navigator.pop(ctx, DeployChoice(DeployParts(files: files, structure: structure, data: data, github: canGit && github), tables: {...choice}))
+            ? () => Navigator.pop(ctx, DeployChoice(DeployParts(files: files, structure: structure, data: data, github: canGit && github, zip: zip), tables: {...choice}))
             : (chosen() && !r.upToDate
                 ? () => Navigator.pop(
-                    ctx, DeployChoice(DeployParts(files: files, structure: !canStructure || structure, data: !canData || data, github: canGit && github)))
+                    ctx, DeployChoice(DeployParts(files: files, structure: !canStructure || structure, data: !canData || data, github: canGit && github, zip: zip)))
                 : null),
         child: Text(tablesChanged() ? tr('Simulate with this choice') : tr('Deploy')),
       ),

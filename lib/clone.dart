@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import 'models.dart';
+import 'site_config.dart';
 
 /// "C:\xampp8\htdocs\shop_clone" → "http://localhost/shop_clone" (empty when the folder is not under an htdocs / www).
 String localUrlFor(String folder) {
@@ -21,7 +22,6 @@ String localUrlFor(String folder) {
 /// Returns the files changed (relative paths).
 List<String> pointToDatabase(String folder, List<String> keep, DbSettings db) {
   final changed = <String>[];
-  String q(String v) => "'${v.replaceAll(r'\', r'\\').replaceAll("'", r"\'")}'";
   final hostPort = db.port.isEmpty || db.port == '3306' ? db.host : '${db.host}:${db.port}';
   final values = {
     'DB_HOST': db.host,
@@ -39,7 +39,7 @@ List<String> pointToDatabase(String folder, List<String> keep, DbSettings db) {
     final out = s.replaceAllMapped(defineRe, (m) {
       final k = m[2]!;
       final v = wordpress && k == 'DB_HOST' ? hostPort : values[k]!;
-      return 'define(${m[1]}$k${m[1]}, ${q(v)})';
+      return 'define(${m[1]}$k${m[1]}, ${SiteConfig.phpString(v)})';
     });
     if (out != s) f.writeAsStringSync(out);
     return true;
@@ -48,18 +48,9 @@ List<String> pointToDatabase(String folder, List<String> keep, DbSettings db) {
   // .env (Laravel, Symfony…)
   final env = File(p.join(folder, '.env'));
   if (env.existsSync()) {
-    final keys = {'DB_HOST': db.host, 'DB_PORT': values['DB_PORT']!, 'DB_DATABASE': db.name, 'DB_USERNAME': db.user, 'DB_PASSWORD': db.pass};
-    var s = env.readAsStringSync();
-    var any = false;
-    for (final e in keys.entries) {
-      final re = RegExp('^${e.key}=.*\$', multiLine: true);
-      if (re.hasMatch(s)) {
-        s = s.replaceAll(re, '${e.key}=${e.value}');
-        any = true;
-      }
-    }
-    if (any) {
-      env.writeAsStringSync(s);
+    final s = env.readAsStringSync();
+    if (SiteConfig.holds('.env', s)) {
+      env.writeAsStringSync(SiteConfig.env(s, db, add: false));
       changed.add('.env');
     }
   }
@@ -79,11 +70,7 @@ List<String> pointToDatabase(String folder, List<String> keep, DbSettings db) {
       continue;
     }
     final s = f.readAsStringSync();
-    final block = StringBuffer('<?php\n// Database of this clone, written by Déploiement on ${DateTime.now().toIso8601String().substring(0, 16)}.\n');
-    for (final e in values.entries) {
-      block.writeln("defined('${e.key}') || define('${e.key}', ${q(e.value)});");
-    }
-    f.writeAsStringSync(s.startsWith('<?php') ? '$block${s.substring(5)}' : '$block?>\n$s');
+    f.writeAsStringSync(SiteConfig.onTop(s, '// Database of this clone, written by Déploiement on ${DateTime.now().toIso8601String().substring(0, 16)}.', SiteConfig.phpBlock(db)));
     changed.add(rel);
   }
   if (changed.isNotEmpty) return changed;

@@ -127,11 +127,12 @@ class ResultView extends StatelessWidget {
       if (r.tables.any((t) => t.changes.isNotEmpty || t.error != null))
         Section(tr('Structure of the chosen tables'), meta: tr('nothing removed'), child: TableChanges(r.tables)),
       if (r.sync.isNotEmpty) Section(tr('Synced data'), meta: tr('nothing deleted'), child: SyncTables(r.sync)),
-      if (r.backups.isNotEmpty || r.missingAfter > 0)
+      if (r.backups.isNotEmpty || r.zip.isNotEmpty || r.missingAfter > 0)
         Section(
           tr('Checks'),
           child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            if (r.backups.isNotEmpty) Fact(tr('Backup'), r.backups.join('  ·  '), mono: true),
+            if (r.zip.isNotEmpty) Fact(tr('Backup before the update'), r.zip, mono: true),
+            if (r.backups.isNotEmpty) Fact(tr('Backup on the target'), r.backups.join('  ·  '), mono: true),
             Fact(
               tr('Database structure'),
               r.missingAfter == 0 ? tr('complete') : tr('{n} table(s) or column(s) still missing', {'n': r.missingAfter}),
@@ -286,6 +287,7 @@ class DeployEnd extends StatelessWidget {
       if (r != null && r.backups.isNotEmpty)
         line(Icons.inventory_2_outlined, p.added,
             ok ? tr('Backup made first: {files}', {'files': r.backups.join(' + ')}) : tr('Backup made first: {files}. The Backups tab puts it back.', {'files': r.backups.join(' + ')})),
+      if (r != null && r.zip.isNotEmpty) line(Icons.folder_zip_outlined, p.added, tr('Backup before the update: {file}', {'file': r.zip.split(RegExp(r'[\\/]')).last})),
       if (r != null && r.missingAfter > 0)
         line(Icons.warning_amber_rounded, p.removed, tr('Database: {n} table(s) or column(s) still missing after the migrations.', {'n': r.missingAfter})),
       if (r != null && r.git.isNotEmpty) line(Icons.cloud_done_outlined, p.added, tr('Sent to GitHub: {what}', {'what': r.git})),

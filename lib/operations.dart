@@ -24,12 +24,13 @@ import 'package.dart';
 import 'report_html.dart';
 import 'sql_view.dart';
 import 'results.dart';
+import 'site_config.dart';
 import 'transport.dart';
 
 part 'cible_ops.dart';
 
 /// Written in the manifest of the backups (the version of pubspec.yaml).
-const appVersion = '1.1.0';
+const appVersion = '1.2.0';
 
 enum Level { step, info, ok, warn, error, detail }
 
@@ -49,7 +50,11 @@ class Journal extends ChangeNotifier {
     notifyListeners();
   }
 
-  void step(String t) => _add(Level.step, t);
+  void step(String t) {
+    stages = const [];
+    _add(Level.step, t);
+  }
+
   void info(String t) => _add(Level.info, t);
   void ok(String t) => _add(Level.ok, t);
   void warn(String t) => _add(Level.warn, t);
@@ -61,11 +66,49 @@ class Journal extends ChangeNotifier {
   void progress(String t, [double? part]) {
     current = t;
     this.part = part;
+    transfer = null;
+    notifyListeners();
+  }
+
+  /// The stages of the operation, in order, and the one it is at.
+  List<Stage> stages = const [];
+  Stage? stage;
+  void plan(List<Stage> l) {
+    stages = l;
+    stage = l.first;
+    notifyListeners();
+  }
+
+  void at(Stage s) {
+    if (!stages.contains(s) || stage == s) return;
+    stage = s;
+    notifyListeners();
+  }
+
+  /// The bytes on their way, when a file is being sent or brought here.
+  Transfer? transfer;
+  void sending(String what, int done, int total, {bool down = false}) {
+    final now = DateTime.now();
+    var x = transfer;
+    final fresh = x == null || x.what != what || x.total != total || done < x.done;
+    if (!fresh && done < total && now.difference(x.told).inMilliseconds < 100) {
+      x.done = done; // told at the next one: ten times a second is enough
+      return;
+    }
+    if (fresh) x = Transfer(what, total, down, now, done);
+    x
+      ..done = done
+      ..told = now;
+    transfer = x;
+    current = '$what: ${fileSize(done)} / ${fileSize(total)}';
+    part = total <= 0 ? null : (done / total).clamp(0, 1).toDouble();
     notifyListeners();
   }
 
   void idle() {
     current = part = null;
+    transfer = null;
+    stages = const [];
     notifyListeners();
   }
 
@@ -75,6 +118,44 @@ class Journal extends ChangeNotifier {
   }
 
   String asText() => lines.map((l) => '${l.time.toIso8601String().substring(11, 19)}  ${l.level.name.padRight(6)} ${l.text}').join('\n');
+}
+
+/// What an operation goes through, shown as a line of stages while it runs.
+enum Stage {
+  prepare('Prepare'),
+  send('Send'),
+  compare('Compare'),
+  backup('Back up'),
+  database('Database'),
+  files('Files'),
+  data('Data'),
+  check('Check'),
+  download('Bring here');
+
+  const Stage(this.english);
+  final String english;
+  String get label => tr(english);
+}
+
+/// A file on its way: how much of it, since when.
+class Transfer {
+  Transfer(this.what, this.total, this.down, this.since, this.from)
+      : done = from,
+        told = since;
+  final String what;
+  final int total, from;
+  final bool down; // brought to this PC
+  final DateTime since;
+  int done;
+  DateTime told;
+
+  /// Bytes per second; null: too early to say.
+  double? get speed {
+    final ms = told.difference(since).inMilliseconds;
+    return ms < 800 || done <= from ? null : (done - from) * 1000 / ms;
+  }
+
+  int? get secondsLeft => speed == null || done >= total ? null : ((total - done) / speed!).ceil();
 }
 
 /// Where the database of an installation or a replacement comes from.
@@ -369,6 +450,29 @@ class Operations {
 
   static Set<String> features(Map<String, dynamic>? status) => (((status ?? {})['features'] as List?) ?? []).map((x) => '$x').toSet();
 
+  /// The settings of the file transfer tried alone: login, project folder. Nothing is written.
+  Future<String> tryTransfer(Target t) async {
+    if (t.transport == Transport.agentOnly) {
+      return _with(t, (a) async => tr('The agent answers: PHP {php}.', {'php': (await a.require('status'))['php']}));
+    }
+    final m = t.missingSettings()..remove(tr('the address of the project (http://… or https://…)'));
+    if (m.isNotEmpty) throw AgentError(tr('Missing: {list}.', {'list': m.join(', ')}));
+    final s = Sender.forTarget(t);
+    await s.open();
+    try {
+      await s.check();
+    } finally {
+      await s.close();
+    }
+    return t.transport == Transport.folder ? tr('The folder is there.') : tr('Connected to {host}, the project folder is there.', {'host': t.host});
+  }
+
+  /// The database settings tried by the agent, from the target itself (it keeps them when they work).
+  Future<String> tryDatabase(Target t) => _with(t, (a) async {
+        final r = await a.require('configure', {'db': t.db.toAgent()});
+        return tr('Connected: {n} tables, {version}.', {'n': r['tables'], 'version': r['version']});
+      });
+
   /// A file of the project as it is on the target: its bytes, or null when the target does not have it.
   Future<Uint8List?> fileOnTarget(Target t, String rel) => _with(t, (a) async {
         final r = await a.call('file', {'path': rel});
@@ -382,6 +486,40 @@ class Operations {
         if (r['too_big'] == true) throw AgentError(tr('{path} is too big to be shown ({mb} MB).', {'path': rel, 'mb': mb((r['size'] as num).toInt())}));
         return base64Decode('${r['base64']}');
       });
+
+  /// The site's config file of this target with the database settings typed in the app; null: nothing to write.
+  /// It starts from the file of this target only, else from the target's own copy when the project keeps it there,
+  /// else from the project's.
+  Future<(String, Uint8List)?> siteConfig(Project pr, Target t) async {
+    final rel = SiteConfig.clean(t.siteConfig);
+    if (rel.isEmpty || !t.db.isSet) return null;
+    if (rel.split('/').contains('..') || rel.contains(':')) throw AgentError(tr('The config file must be inside the project folder: {file}', {'file': rel}));
+    final own = t.files.any((f) => SiteConfig.clean(f.remote) == rel);
+    List<int>? now;
+    if (!own && Patterns([...pr.keep, ...pr.exclude]).matches(rel)) now = await fileOnTarget(t, rel);
+    if (now == null) {
+      final f = File(PackageBuilder.localPathOf(pr, t, rel));
+      if (f.existsSync()) now = await f.readAsBytes();
+    }
+    try {
+      return (rel, SiteConfig.build(rel, now, t.db, pr.folder));
+    } on SiteConfigError catch (e) {
+      throw AgentError('${tr('The database settings could not be written in {file}. Nothing was sent.', {'file': rel})}\n$e');
+    }
+  }
+
+  /// What the backup made on the target before a deployment leaves out: the kept files, which a deployment never
+  /// touches — but not those it writes itself (the config of the site, the files of this target only).
+  static List<String> keepInBackup(Project pr, Target t) {
+    final written = [
+      if (t.db.isSet && t.siteConfig.trim().isNotEmpty) SiteConfig.clean(t.siteConfig),
+      for (final f in t.files) SiteConfig.clean(f.remote),
+    ];
+    return [
+      for (final k in pr.keep)
+        if (!written.any(Patterns([k]).matches)) k,
+    ];
+  }
 
   /// A copy of the target on this PC (its files, kept ones included, and its database), registered as a new target
   /// so changes can be tried on it before production. The target is only read: one backup is made there, downloaded,
@@ -406,7 +544,7 @@ class Operations {
       for (final name in (b['files'] as List).cast<String>()) {
         final f = File(p.join(Store.work.path, name));
         log.info(tr('Downloading {file}…', {'file': name}));
-        await a.download(name, f, log.progress);
+        await a.download(name, f, log.progress, onBytes: (n, total) => log.sending(name, n, total, down: true));
         got.add(f);
         await a.call('delete', {'file': name, 'folder': 'backups'}); // this copy is not a backup of the target
       }
@@ -510,7 +648,9 @@ class Operations {
       throw AgentError(tr('The project "{name}" has no folder on this PC yet (or it was moved): choose it in the project settings.', {'name': pr.name}));
     }
     final b = PackageBuilder(settings, pr, t);
-    final scan = await b.scan(log.progress);
+    final site = await siteConfig(pr, t);
+    if (site != null) log.info(tr('Database settings of "{name}" written in {file} (the file of this PC does not change).', {'name': t.name, 'file': site.$1}));
+    final scan = await b.scan(log.progress, own: {if (site != null) site.$1: site.$2});
     Set<String>? only;
     if (features(status).contains('compare')) {
       final c = await a.require('compare', {'files': scan.files, 'keep': pr.keep, 'force': scan.force});
@@ -519,7 +659,8 @@ class Operations {
     }
     final f = await b.build(log.progress, scan: scan, only: only);
     log.info(tr('Sending the package ({mb}) by {transport}…', {'mb': mb(f.lengthSync()), 'transport': t.transport.label}));
-    await s.deliver(a, f, p.basename(f.path), log.progress);
+    log.at(Stage.send);
+    await s.deliver(a, f, p.basename(f.path), log.progress, onBytes: (n, total) => log.sending(tr('Package'), n, total));
     log.ok(tr('Package received and checked by the target.'));
     return p.basename(f.path);
   }
@@ -535,7 +676,7 @@ class Operations {
     }
     log.info(tr('Sending the copy of {source} ({mb})…', {'source': src.label, 'mb': mb(f.lengthSync())}));
     final name = 'db-copy-${DateTime.now().millisecondsSinceEpoch}.sql.gz';
-    await s.deliver(a, f, name, log.progress);
+    await s.deliver(a, f, name, log.progress, onBytes: (n, total) => log.sending(tr('Database copy'), n, total));
     log.ok(tr('Database copy received and checked by the target.'));
     try {
       f.deleteSync();
@@ -549,7 +690,7 @@ class Operations {
         final b = await a.loop('backup', {'db': true, 'files': false}, log.progress);
         final file = (b['files'] as List).first as String;
         final dest = File(p.join(Store.work.path, 'db-target-${DateTime.now().millisecondsSinceEpoch}.sql.gz'));
-        await a.download(file, dest, log.progress);
+        await a.download(file, dest, log.progress, onBytes: (n, total) => log.sending(file, n, total, down: true));
         log.ok(tr('Database of "{name}" downloaded ({mb}).', {'name': source.name, 'mb': mb(dest.lengthSync())}));
         return dest;
       });
@@ -624,9 +765,11 @@ class Operations {
   /// What "Deploy" would do, without changing anything. The package stays on the target: the deployment reuses it.
   Future<Report> simulate(Project pr, Target t) => _with(t, (a) => _withSender(t, (s) async {
             log.step(tr('Simulation: what "Deploy" would do on "{name}"', {'name': t.name}));
+            log.plan(const [Stage.prepare, Stage.send, Stage.compare]);
             await _configure(a, t);
             final status = await _status(a, t, s: s);
             final pkg = await _deliverPackage(pr, t, a, s, status);
+            log.at(Stage.compare);
             final plan = await a.require('plan', {'package': pkg});
             final rep = Report(target: t.name, package: pkg, plan: plan, status: status)..tablesKey = pr.tablesKey;
             _describePlan(plan);
@@ -674,14 +817,21 @@ class Operations {
   /// the files, the structure (migrations), the data (synced tables); a part not chosen stays as it is on the target.
   /// The result says what was done, also when it failed (then [DeployResult.error] says where it stopped and the
   /// error is thrown again).
-  Future<DeployResult> deploy(Project pr, Target t, {String? package, DeployParts parts = const DeployParts()}) {
-    final res = DeployResult(time: DateTime.now(), project: pr.name, target: t.name)..parts = parts;
+  /// [zip]: the path of the complete backup just made on this PC, for the history.
+  Future<DeployResult> deploy(Project pr, Target t, {String? package, DeployParts parts = const DeployParts(), String zip = ''}) {
+    final res = DeployResult(time: DateTime.now(), project: pr.name, target: t.name)
+      ..parts = parts
+      ..zip = zip;
     final clock = Stopwatch()..start();
     return _with(t, (a) => _withSender(t, (s) async {
           try {
             log.step(parts.all
                 ? tr('Deploying "{project}" to "{target}": files, migrations, synced tables — the target keeps its data', {'project': pr.name, 'target': t.name})
                 : tr('Deploying "{project}" to "{target}": {parts} only — the target keeps its data', {'project': pr.name, 'target': t.name, 'parts': parts.label}));
+            log.plan([
+              Stage.prepare, Stage.send, Stage.backup, //
+              if (parts.structure) Stage.database, if (parts.files) Stage.files, if (parts.data && pr.dataTables.isNotEmpty) Stage.data, Stage.check,
+            ]);
             await _configure(a, t);
             final status = await _status(a, t, s: s);
             final sdb = ((status['db'] as Map?) ?? {}).cast<String, dynamic>();
@@ -716,16 +866,18 @@ class Operations {
 
             // the database is always backed up when there is one; the files only when they are sent
             var saved = <String>[];
+            log.at(Stage.backup);
             if (dbOk || parts.files) {
               log.info(dbOk && parts.files
                   ? tr('Backup of the target database and files…')
                   : (dbOk ? tr('Backup of the target database…') : tr('Backup of the target files…')));
-              final b = await a.loop('backup', {'db': dbOk, 'files': parts.files}, log.progress);
+              final b = await a.loop('backup', {'db': dbOk, 'files': parts.files, 'keep': keepInBackup(pr, t)}, log.progress);
               saved = (b['files'] as List).cast<String>();
               res.backups = saved;
               log.ok(tr('Backup done on the target: {files}.', {'files': saved.join(', ')}));
             }
 
+            log.at(Stage.database);
             final mig = _migrationsOf(plan);
             final run = [for (final m in (mig['run'] as List? ?? [])) '${(m as Map)['path']}'];
             final base = ((mig['baseline'] as List?) ?? []).map((x) => '$x').toList();
@@ -766,6 +918,7 @@ class Operations {
             }
 
             if (parts.files) {
+              log.at(Stage.files);
               log.info(tr('Writing the files…'));
               final w = await a.require('apply_files', {'package': name});
               res
@@ -780,11 +933,13 @@ class Operations {
             if (dbOk && pr.dataTables.isNotEmpty && !parts.data) {
               log.info(tr('Data not chosen: the synced tables stay as they are.'));
             } else if (dbOk && pr.dataTables.isNotEmpty) {
+              log.at(Stage.data);
               log.info(tr('Rows of the tables whose data is sent…'));
               final sy = await a.loop('sync', {'package': name, 'dry_run': false}, log.progress);
               res.sync = syncResults(sy['tables']);
               _describeSync(res.sync, dryRun: false);
             }
+            log.at(Stage.check);
             if (dbOk) res.missingAfter = await _verify(a, name);
             await a.call('delete', {'file': name, 'folder': 'packages'});
             if (parts.github) {
@@ -905,11 +1060,11 @@ class Operations {
                 : tr('Installing "{project}" on "{target}" with {source}', {'project': pr.name, 'target': t.name, 'source': src.label}));
             final status = await _status(a, t, s: s);
             if (status['php'] != null && !RegExp(r'^[89]\.').hasMatch('${status['php']}')) log.warn(tr('PHP {v} on the target: check that your project supports it.', {'v': status['php']}));
+            if (t.db.isSet) await _configure(a, t); // wrong settings: said before anything is written
             final pkg = await _deliverPackage(pr, t, a, s, status);
             log.info(tr('Writing the files…'));
             final w = await a.require('apply_files', {'package': pkg});
             log.ok(tr('{written} file(s) written, {same} already there.', {'written': w['written'], 'same': w['same']}));
-            if (t.db.isSet) await _configure(a, t);
             if (src != null) {
               var st = await a.require('status');
               var db = ((st['db'] as Map?) ?? {}).cast<String, dynamic>();

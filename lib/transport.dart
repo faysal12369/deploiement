@@ -13,11 +13,14 @@ abstract class Sender {
   Future<void> close();
 
   /// [rel]: path relative to the project folder on the target ("deploy-agent-x.php", ".deploy/packages/p.zip.part").
-  Future<void> send(File local, String rel, Progress progress);
+  Future<void> send(File local, String rel, Progress progress, {void Function(int done, int total)? onBytes});
+
+  /// The project folder is there; nothing is written.
+  Future<void> check() async {}
 
   /// A package or a database copy for the agent: sent as "`name`.part" into its private folder, checked, renamed.
   Future<void> deliver(AgentClient agent, File local, String name, Progress progress, {void Function(int done, int total)? onBytes}) async {
-    await send(local, '${agent.target.privateDir.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '')}/packages/$name.part', progress);
+    await send(local, '${agent.target.privateDir.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '')}/packages/$name.part', progress, onBytes: onBytes);
     await agent.uploadDone(local, name);
   }
 
@@ -112,11 +115,14 @@ class FileTransferSender extends Sender {
           .hasMatch('$e');
 
   @override
-  Future<void> send(File local, String rel, Progress progress) async {
+  Future<void> check() => _toProject();
+
+  @override
+  Future<void> send(File local, String rel, Progress progress, {void Function(int done, int total)? onBytes}) async {
     const tries = 3;
     for (var n = 1;; n++) {
       try {
-        return await _send(local, rel, progress);
+        return await _send(local, rel, progress, onBytes);
       } catch (e) {
         if (!_passing(e)) rethrow;
         final raw = '$e';
@@ -139,9 +145,8 @@ class FileTransferSender extends Sender {
     }
   }
 
-  Future<void> _send(File local, String rel, Progress progress) async {
+  Future<void> _toProject() async {
     final root = t.remotePath.trim();
-    final sub = p.posix.dirname(rel.replaceAll('\\', '/'));
     // absolute, or relative to the login folder
     if (root.startsWith('/')) {
       if (!await _client.changeDirectory('/')) throw AgentError(tr('Folder "/" not accessible on {host}.', {'host': t.host}));
@@ -150,11 +155,19 @@ class FileTransferSender extends Sender {
       await _client.changeDirectory(home);
     }
     await _cd(root, create: false);
+  }
+
+  Future<void> _send(File local, String rel, Progress progress, void Function(int done, int total)? onBytes) async {
+    final sub = p.posix.dirname(rel.replaceAll('\\', '/'));
+    await _toProject();
+    final total = await local.length();
     if (sub != '.') await _cd(sub, create: true);
     final name = p.posix.basename(rel);
     var last = -10;
     final ok = await _client.uploadFile(local, sRemoteName: name, onProgress: (pct, _, _) {
-      if (pct - last >= 10 || pct >= 100) {
+      if (onBytes != null) {
+        onBytes((total * pct / 100).round().clamp(0, total), total);
+      } else if (pct - last >= 10 || pct >= 100) {
         last = pct.round();
         progress('$name: ${pct.round()} %');
       }
@@ -177,10 +190,27 @@ class FolderSender extends Sender {
   Future<void> close() async {}
 
   @override
-  Future<void> send(File local, String rel, Progress progress) async {
+  Future<void> send(File local, String rel, Progress progress, {void Function(int done, int total)? onBytes}) async {
     final dest = File(p.normalize(p.join(t.remotePath, rel.replaceAll('/', p.separator))));
     await dest.parent.create(recursive: true);
-    await local.copy(dest.path);
+    if (onBytes == null) {
+      await local.copy(dest.path);
+    } else {
+      // in pieces: over a network a big package takes a while, and says where it is
+      final total = await local.length(), from = await local.open(), to = await dest.open(mode: FileMode.write);
+      try {
+        for (var done = 0; done < total;) {
+          final x = await from.read(1024 * 1024);
+          if (x.isEmpty) break;
+          await to.writeFrom(x);
+          onBytes(done += x.length, total);
+        }
+      } finally {
+        await from.close();
+        await to.close();
+      }
+      return;
+    }
     progress('${p.basename(rel)}: ${tr('copied')}');
   }
 }
@@ -200,7 +230,7 @@ class AgentSender extends Sender {
   Future<void> close() async {}
 
   @override
-  Future<void> send(File local, String rel, Progress progress) async =>
+  Future<void> send(File local, String rel, Progress progress, {void Function(int done, int total)? onBytes}) async =>
       throw AgentError(tr('With "Agent only", the app cannot place files by itself: save the agent to a file and copy it by hand into the project folder of the target.'));
 
   @override

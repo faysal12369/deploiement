@@ -306,7 +306,7 @@ class _RestorePageState extends State<RestorePage> {
 
   Widget _mode(RestorePlan plan) {
     final both = plan.hasDb && plan.hasFiles;
-    Widget line(RestoreMode m, String title, String help, bool enabled) => _Radio(title, help: help, on: s.mode == m, enabled: enabled && !app.busy, onTap: () => setState(() => s.mode = m));
+    Widget line(RestoreMode m, String title, String help, bool enabled) => RadioLine(title, help: help, on: s.mode == m, enabled: enabled && !app.busy, onTap: () => setState(() => s.mode = m));
     return Section(
       tr('What to restore'),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -337,8 +337,8 @@ class _RestorePageState extends State<RestorePage> {
           Text(pl(diff, '{n} file is on the target with another content', '{n} files are on the target with another content', '{n} fichier existe sur la cible avec un autre contenu',
               '{n} fichiers existent sur la cible avec un autre contenu'), style: ty.strong),
           const SizedBox(height: 4),
-          _Radio(tr('Keep the files of the target'), on: !s.overwrite, onTap: () => setState(() => s.overwrite = false)),
-          _Radio(tr('Replace them with those of the backup'),
+          RadioLine(tr('Keep the files of the target'), on: !s.overwrite, onTap: () => setState(() => s.overwrite = false)),
+          RadioLine(tr('Replace them with those of the backup'),
               key: const ValueKey('restore-overwrite'), help: tr('The files replaced go into the recovery point.'), on: s.overwrite, onTap: () => setState(() => s.overwrite = true)),
         ],
         if (list.isNotEmpty)
@@ -413,8 +413,8 @@ class _RestorePageState extends State<RestorePage> {
           Text(pl(extra.length, '{n} table of the target is not in the backup', '{n} tables of the target are not in the backup', '{n} table de la cible n\'est pas dans la sauvegarde',
               '{n} tables de la cible ne sont pas dans la sauvegarde'), style: ty.strong),
           Padding(padding: const EdgeInsets.only(top: 4), child: Text(extra.take(12).join(', ') + (extra.length > 12 ? '…' : ''), style: ty.mono())),
-          _Radio(tr('Keep them'), on: !s.dropExtra, onTap: () => setState(() => s.dropExtra = false)),
-          _Radio(tr('Delete them'), help: tr('With their rows. They stay in the recovery point.'), on: s.dropExtra, onTap: () => setState(() => s.dropExtra = true)),
+          RadioLine(tr('Keep them'), on: !s.dropExtra, onTap: () => setState(() => s.dropExtra = false)),
+          RadioLine(tr('Delete them'), help: tr('With their rows. They stay in the recovery point.'), on: s.dropExtra, onTap: () => setState(() => s.dropExtra = true)),
         ],
       ]),
     );
@@ -517,41 +517,6 @@ class _Head extends StatelessWidget {
           else
             SizedBox(width: w, child: Text(tr(text), style: ty.head(), textAlign: TextAlign.right)),
       ]),
-    );
-  }
-}
-
-class _Radio extends StatelessWidget {
-  const _Radio(this.label, {super.key, this.help, required this.on, required this.onTap, this.enabled = true});
-  final String label;
-  final String? help;
-  final bool on, enabled;
-  final VoidCallback onTap;
-  @override
-  Widget build(BuildContext context) {
-    final ty = Ty.of(context);
-    return Semantics(
-      checked: on,
-      inMutuallyExclusiveGroup: true,
-      child: InkWell(
-        onTap: enabled ? onTap : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Icon(on ? Icons.radio_button_checked : Icons.radio_button_off, size: 18, color: !enabled ? ty.p.field : (on ? ty.p.accent : ty.p.faint)),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(label, style: enabled ? ty.body : ty.body.copyWith(color: ty.p.faint)),
-                if (help != null) Text(help!, style: ty.small),
-              ]),
-            ),
-          ]),
-        ),
-      ),
     );
   }
 }

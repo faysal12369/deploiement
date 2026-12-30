@@ -2,6 +2,7 @@
 // (target) and green (this PC), the part of a line that changed marked darker. Side by side on wide windows, in one
 // column on narrow ones (the whole window on the narrowest). Long lines wrap under their own indentation; the
 // unchanged lines between the changes open with a click; the code can be selected without its line numbers.
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -14,6 +15,7 @@ import 'models.dart';
 import 'motion.dart';
 import 'operations.dart';
 import 'package.dart';
+import 'site_config.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -35,8 +37,16 @@ Future<void> showFileDiff(BuildContext context, AppSettings settings, Project pr
 
 /// Both versions of a file: on the target (null: not there) and on this PC (null: not there).
 Future<(Uint8List?, Uint8List?)> fileVersions(AppSettings settings, Project pr, Target t, String rel, String kind) async {
+  final ops = Operations(settings, Journal());
+  final target = kind == 'A' ? null : await ops.fileOnTarget(t, rel);
+  // the site's config with the database settings of this target: what is sent, the passwords hidden
+  if (kind != 'D' && rel == SiteConfig.clean(t.siteConfig)) {
+    if (await ops.siteConfig(pr, t) case (_, final sent)?) {
+      final (a, b) = SiteConfig.mask(rel, SiteConfig.decode(target ?? const []).$1, SiteConfig.decode(sent).$1);
+      return (target == null ? null : Uint8List.fromList(utf8.encode(a)), Uint8List.fromList(utf8.encode(b)));
+    }
+  }
   final local = kind == 'D' ? null : await File(PackageBuilder.localPathOf(pr, t, rel)).readAsBytes();
-  final target = kind == 'A' ? null : await Operations(settings, Journal()).fileOnTarget(t, rel);
   return (target, local);
 }
 

@@ -9,7 +9,7 @@ import 'format.dart';
 import 'i18n.dart';
 import 'models.dart';
 import 'motion.dart';
-import 'operations.dart' show Level, LogLine;
+import 'operations.dart' show Level, LogLine, Stage, Transfer;
 import 'theme.dart';
 import 'widgets.dart';
 
@@ -204,61 +204,158 @@ class _WorkingPanelState extends State<WorkingPanel> {
             final title = lines.where((l) => l.level == Level.step).map((l) => l.text).lastOrNull ?? tr('Working…');
             final now = app.journal.current ?? lines.where((l) => l.level != Level.detail).map((l) => l.text).lastOrNull ?? '';
             final done = lines.where((l) => l.level == Level.ok).toList();
-            return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              const DeployLoader(),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(children: [
-                    Flexible(child: Text(title, style: ty.cardTitle, maxLines: 2, overflow: TextOverflow.ellipsis)),
-                    const SizedBox(width: 10),
-                    const Dots(),
+            final log = app.journal;
+            final route = _route(app);
+            return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                const DeployLoader(),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(title, style: ty.cardTitle, maxLines: 2, overflow: TextOverflow.ellipsis),
+                    if (route != null) Padding(padding: const EdgeInsets.only(top: 6), child: RouteLine(route.$1, route.$2)),
                   ]),
-                  const SizedBox(height: 6),
-                  AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 260),
-                    layoutBuilder: (current, previous) => current ?? const SizedBox(), // the new step replaces the old one
-                    transitionBuilder: (child, a) => FadeTransition(
-                      opacity: a,
-                      child: SlideTransition(position: Tween(begin: const Offset(0, .4), end: Offset.zero).animate(a), child: child),
-                    ),
-                    child: Text(now, key: ValueKey(app.journal.part == null ? now : ''), maxLines: 1, overflow: TextOverflow.ellipsis, style: ty.mono(size: 12.5, color: p.muted)),
-                  ),
-                  if (app.journal.part case final part?)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 12),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
-                        child: LinearProgressIndicator(value: part.clamp(0, 1).toDouble(), minHeight: 4, backgroundColor: p.rule),
-                      ),
-                    ),
-                  if (done.isNotEmpty) ...[
-                    const SizedBox(height: 10),
-                    for (final l in done.reversed.take(4).toList().reversed)
-                      Appear(
-                        key: ValueKey(l),
-                        dy: 6,
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 2),
-                          child: Row(children: [
-                            Icon(Icons.check_circle, size: 14, color: p.added),
-                            const SizedBox(width: 8),
-                            Expanded(child: Text(l.text, style: ty.small, maxLines: 1, overflow: TextOverflow.ellipsis)),
-                          ]),
-                        ),
-                      ),
-                  ],
+                ),
+                const SizedBox(width: 12),
+                Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+                  Text(s < 60 ? '$s s' : duration(s.toDouble()), style: ty.figure(size: 13, color: p.muted)),
+                  if (app.canStop) Padding(padding: const EdgeInsets.only(top: 8), child: OutlinedButton(key: const ValueKey('stop'), onPressed: app.stop, child: Text(tr('Stop')))),
                 ]),
-              ),
-              const SizedBox(width: 12),
-              Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-                Text(s < 60 ? '$s s' : duration(s.toDouble()), style: ty.figure(size: 13, color: p.muted)),
-                if (app.canStop) Padding(padding: const EdgeInsets.only(top: 8), child: OutlinedButton(key: const ValueKey('stop'), onPressed: app.stop, child: Text(tr('Stop')))),
               ]),
+              if (log.stages.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 20), child: StageLine(log.stages, log.stage)),
+              const SizedBox(height: 16),
+              if (log.transfer case final x?)
+                TransferLine(x)
+              else ...[
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 260),
+                  layoutBuilder: (current, previous) => current ?? const SizedBox(), // the new step replaces the old one
+                  transitionBuilder: (child, a) => FadeTransition(
+                    opacity: a,
+                    child: SlideTransition(position: Tween(begin: const Offset(0, .4), end: Offset.zero).animate(a), child: child),
+                  ),
+                  child: Align(
+                    key: ValueKey(log.part == null ? now : ''),
+                    alignment: Alignment.centerLeft,
+                    child: Text(now, maxLines: 1, overflow: TextOverflow.ellipsis, style: ty.body.copyWith(fontSize: 13.5, color: p.muted)),
+                  ),
+                ),
+                if (log.part case final part?) Padding(padding: const EdgeInsets.only(top: 8), child: _Bar(part)),
+              ],
+              if (done.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                for (final l in done.reversed.take(4).toList().reversed)
+                  Appear(
+                    key: ValueKey(l),
+                    dy: 6,
+                    child: Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Row(children: [
+                        Icon(Icons.check_circle, size: 14, color: p.added),
+                        const SizedBox(width: 8),
+                        Expanded(child: Text(l.text, style: ty.small, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                      ]),
+                    ),
+                  ),
+              ],
             ]);
           },
         ),
       ),
     );
+  }
+}
+
+/// From where to where, while files travel: the project to the target, or the target to this PC.
+(String, String)? _route(AppState app) {
+  for (final pr in app.projects) {
+    for (final t in pr.targets) {
+      if (t.id != app.busyTarget) continue;
+      final stages = app.journal.stages, down = app.journal.transfer?.down ?? stages.contains(Stage.download);
+      if (app.journal.transfer == null && stages.isEmpty) return null;
+      return down ? (t.name, tr('This PC')) : (pr.name, t.name);
+    }
+  }
+  return null;
+}
+
+class _Bar extends StatelessWidget {
+  const _Bar(this.part);
+  final double part;
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+        borderRadius: BorderRadius.circular(3),
+        child: LinearProgressIndicator(value: part.clamp(0, 1).toDouble(), minHeight: 6, backgroundColor: Palette.of(context).rule),
+      );
+}
+
+/// A file on its way: its name, how much of it, how fast, how long still.
+class TransferLine extends StatelessWidget {
+  const TransferLine(this.x, {super.key});
+  final Transfer x;
+
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    final p = ty.p;
+    final part = x.total <= 0 ? 0.0 : (x.done / x.total).clamp(0, 1).toDouble();
+    final left = x.secondsLeft;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+        Icon(x.down ? Icons.download_outlined : Icons.upload_outlined, size: 17, color: p.accent),
+        const SizedBox(width: 8),
+        Expanded(child: Text(x.what, style: ty.body.copyWith(fontSize: 13.5, height: 1.2), maxLines: 1, overflow: TextOverflow.ellipsis)),
+        const SizedBox(width: 16),
+        Text('${(part * 100).floor()} %', style: ty.figure(size: 20, weight: FontWeight.w500)),
+      ]),
+      const SizedBox(height: 8),
+      _Bar(part),
+      const SizedBox(height: 8),
+      Text(
+          [
+            '${fileSize(x.done)} / ${fileSize(x.total)}',
+            if (x.speed case final v?) tr('{size} per second', {'size': fileSize(v.round())}),
+            if (left != null && left > 1) tr('about {time} left', {'time': left < 60 ? '$left s' : duration(left.toDouble())}),
+          ].join('  ·  '),
+          style: ty.figure(size: 13, color: p.muted)),
+    ]);
+  }
+}
+
+/// The stages of an operation: done, running, still to come, joined by a line like a route.
+class StageLine extends StatelessWidget {
+  const StageLine(this.stages, this.now, {super.key});
+  final List<Stage> stages;
+  final Stage? now;
+
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    final p = ty.p;
+    final at = now == null ? 0 : stages.indexOf(now!);
+    return Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      for (final (i, s) in stages.indexed)
+        Flexible(
+          // the last one has no line after it: only its name
+          flex: i == stages.length - 1 ? 0 : 1,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(mainAxisSize: i == stages.length - 1 ? MainAxisSize.min : MainAxisSize.max, children: [
+              Container(
+                width: 16,
+                height: 16,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: i < at ? p.accent : p.surface,
+                  border: Border.all(color: i <= at ? p.accent : p.field, width: i == at ? 5 : 1.5),
+                ),
+                child: i < at ? Icon(Icons.check, size: 11, color: p.onAccent) : null,
+              ),
+              if (i < stages.length - 1) Expanded(child: Container(height: 1.5, margin: const EdgeInsets.symmetric(horizontal: 4), color: i < at ? p.accent : p.rule)),
+            ]),
+            const SizedBox(height: 6),
+            Text(s.label, style: ty.small.copyWith(color: i == at ? p.ink : (i < at ? p.muted : p.faint), fontWeight: i == at ? FontWeight.w600 : null), overflow: TextOverflow.ellipsis),
+          ]),
+        ),
+    ]);
   }
 }

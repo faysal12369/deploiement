@@ -4,6 +4,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:deploiement/app_state.dart';
@@ -134,7 +135,65 @@ void main() {
       await tester.tap(find.text('Close'));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 9));
+
+      // ---- the other way: from the target to the project of this PC; the file replaced goes to the Recycle Bin
+      final binned = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('deploiement/shell'), (c) async {
+        for (final x in c.arguments as List) {
+          binned.add(p.basename('$x'));
+          File('$x').deleteSync();
+        }
+        return true;
+      });
+      final work = Directory(p.join(settings.path, 'work-copy'));
+      writeIn(work, 'index.php', '<?php echo "mine";');
+      app.projects.first.folder = work.path;
+      app.go('t:dest:backups');
+      await tester.pumpAndSettle();
+      app.go('t:dest:files');
+      await until(() => shown(find.byKey(const ValueKey('file-new.txt'))) && shown(find.byKey(const ValueKey('pc-index.php'))), 'both sides');
+      await tester.tap(find.byKey(const ValueKey('files-all')));
+      await tester.pump();
+      await press('side-bring');
+      await until(() => shown('1 file is already on this PC'), 'asked before replacing on this PC');
+      expect(File(p.join(work.path, 'index.php')).readAsStringSync(), contains('mine'));
+      await tester.tap(find.byKey(const ValueKey('pc-replace')));
+      await until(() => !app.busy && File(p.join(work.path, 'new.txt')).existsSync(), 'brought here');
+      expect(File(p.join(work.path, 'index.php')).readAsStringSync(), 'sent');
+      expect(binned, ['index.php']);
+      expect(File(p.join(work.path, '.env')).existsSync(), false, reason: 'the secrets stay on the target');
+      expect(work.listSync(recursive: true).where((e) => e.path.endsWith('.part')), isEmpty);
+      await tester.pump(const Duration(seconds: 9));
+
+      // ---- Deploy: the complete ZIP first; when it cannot be made, nothing is deployed
+      app.projects.first.keep = ['.env', 'uploads/'];
+      writeIn(work, 'index.php', '<?php echo "update";');
+      Future<void> deploy(String backups) async {
+        app.settings.backupFolder = backups;
+        app.go('t:dest');
+        await tester.pumpAndSettle();
+        await press('target-deploy');
+        await until(() => shown(find.byKey(const ValueKey('confirm-deploy'))), 'asked: ${app.journal.lines.lastOrNull?.text}');
+        await tester.tap(find.byKey(const ValueKey('confirm-deploy')));
+        await until(() => !app.busy && shown(find.byKey(const ValueKey('deploy-end-ok'))), 'finished');
+      }
+
+      final blocked = File(p.join(settings.path, 'not-a-folder'))..writeAsStringSync('x');
+      await deploy(p.join(blocked.path, 'backups'));
+      expect(find.textContaining('nothing was deployed'), findsWidgets);
+      expect(index(), 'sent');
+      await press('deploy-end-ok');
+      await tester.pumpAndSettle();
+      await deploy('');
+      expect(index(), '<?php echo "update";');
+      final zips = app.backups.list(target: tb).where((x) => x.present && x.format == 'zip');
+      expect(zips.length, 1);
+      expect(app.lastResult['dest']!.zip, zips.first.file.path);
+      expect(find.textContaining('Backup before the update'), findsWidgets);
+      await press('deploy-end-ok');
+      await tester.pump(const Duration(seconds: 9));
     } finally {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(const MethodChannel('deploiement/shell'), null);
       await tester.runAsync(() async {
         for (final d in [a, b, settings]) {
           if (d.existsSync()) d.deleteSync(recursive: true);

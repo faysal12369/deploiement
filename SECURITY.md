@@ -13,6 +13,8 @@ Déploiement places a PHP agent on your servers. That agent can write files and 
 - Backups on your PC hold the whole database: they are kept in the `backups` folder of the app or the one you choose
   (never a folder a web server publishes). Files that hold passwords are left out of them, and no password is written in
   the manifest. Backups are not encrypted: protect them like the database itself.
+- Database settings typed in the app are encrypted on your PC like the other passwords. When you ask for them to be written
+  in the site's config file, the package sent to the server holds them; they are hidden in the comparisons and reports.
 - A backup to restore is never run or unpacked before it is checked: paths that leave the project folder, links,
   encrypted files, abnormal sizes, wrong checksums and SQL that reaches another database, users, files or server
   settings are refused.

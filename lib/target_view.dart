@@ -7,19 +7,25 @@ import 'package:flutter/material.dart';
 
 import 'app_state.dart';
 import 'attention.dart';
+import 'backup_library.dart';
 import 'auto_save.dart';
 import 'db_compare_view.dart';
 import 'dialogs.dart';
+import 'format.dart';
 import 'git.dart' show kGitHub;
 import 'i18n.dart';
 import 'models.dart';
+import 'agent_client.dart' show AgentError;
+import 'local.dart' show Patterns;
 import 'operations.dart';
+import 'package.dart' show PackageBuilder;
 import 'pickers.dart';
 import 'report_view.dart';
 import 'restore_view.dart' show PendingRestore;
 import 'sql_view.dart';
 import 'result_view.dart';
 import 'results.dart' show DeployParts;
+import 'site_config.dart';
 import 'target_frame.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -76,6 +82,8 @@ class _TargetPageState extends State<TargetPage> {
       app.journal.info(tr('Data taken out of the list (no key shared with the target, so it can never be sent): {t}', {'t': dropped.join(', ')}));
     }
     // the choice of tables can change in the dialog: then a new simulation with it, and the dialog again
+    final zips = app.backups.list(target: t).where((b) => b.format == 'zip' && b.present);
+    final lastZip = zips.isEmpty ? '' : '${dateTime(zips.first.date)}, ${fileSize(zips.first.size)}';
     late DeployParts parts;
     DeployParts? kept; // the boxes left before "Simulate with this choice": the next dialog shows them as they were
     while (true) {
@@ -85,7 +93,7 @@ class _TargetPageState extends State<TargetPage> {
         await showUpToDate(context, t, r);
         return;
       }
-      final c = await confirmDeploy(context, t, r, project: pr, gitBranch: kGitHub && pr.gitReady ? pr.gitBranch.trim() : '', parts: kept);
+      final c = await confirmDeploy(context, t, r, project: pr, gitBranch: kGitHub && pr.gitReady ? pr.gitBranch.trim() : '', parts: kept, lastZip: lastZip);
       if (c == null || !mounted) return;
       if (c.tables == null) {
         parts = c.parts;
@@ -99,7 +107,27 @@ class _TargetPageState extends State<TargetPage> {
     }
     final pkg = r.package;
     final started = DateTime.now();
-    final done = await app.run(t, (o) => o.deploy(pr, t, package: pkg, parts: parts));
+    t.zipBefore = parts.zip;
+    app.save();
+    // the version online today, complete, on this PC; the deployment starts only when it is there and checked
+    BackupRecord? zip;
+    if (parts.zip) {
+      zip = await app.run(t, (o) => o.exportCible(pr, t, 'zip'), canStop: true);
+      if (zip == null) {
+        final e = app.errors[t.id];
+        if (e == null) {
+          app.notify(tr('Stopped: nothing was deployed.'), severity: Severity.info);
+          return;
+        }
+        app.errors[t.id] = '${tr('The backup before the update failed: nothing was deployed.')} $e';
+        app.changed();
+        Attention.call(ok: false);
+        final c = app.navigatorKey.currentContext;
+        if (c != null && c.mounted) await showDeployEnd(c, target: t.name, r: null, error: app.errors[t.id]);
+        return;
+      }
+    }
+    final done = await app.run(t, (o) => o.deploy(pr, t, package: pkg, parts: parts, zip: zip?.file.path ?? ''));
     app.reports.remove(t.id);
     app.activityOpen = false;
     app.changed();
@@ -384,9 +412,66 @@ class _TargetSettingsState extends State<TargetSettings> with AutoSave {
     'dbName': TextEditingController(text: t.db.name),
     'dbUser': TextEditingController(text: t.db.user),
     'dbPass': TextEditingController(text: t.db.pass),
+    'siteConfig': TextEditingController(text: t.siteConfig),
   };
   late bool autoDb = !t.db.isSet;
-  bool showPass = false;
+  late bool writeConfig = t.siteConfig.isNotEmpty;
+  List<String>? found; // the files of the project that hold its database settings
+  late final whereTyped = Listenable.merge([c['host'], c['remotePath']]);
+  late final configTyped = Listenable.merge([c['siteConfig'], c['dbHost'], c['dbPort'], c['dbName'], c['dbUser'], c['dbPass']]);
+
+  @override
+  void initState() {
+    super.initState();
+    SiteConfig.candidates(widget.project.folder).then((l) {
+      if (!mounted) return;
+      found = l;
+      redraw.value++; // not setState: nothing to save
+    });
+  }
+
+  final redraw = ValueNotifier(0);
+
+  @override
+  void dispose() {
+    super.dispose();
+    redraw.dispose();
+  }
+
+  DbSettings get typedDb =>
+      DbSettings(host: c['dbHost']!.text.trim(), port: c['dbPort']!.text.trim(), name: c['dbName']!.text.trim(), user: c['dbUser']!.text.trim(), pass: c['dbPass']!.text);
+
+  /// The target as it is on the screen, saved first.
+  Target typed() {
+    flush();
+    return widget.target;
+  }
+
+  void _transport(Transport v) => setState(() {
+        // the port of the old one, never changed by hand: the port of the new one
+        final port = c['port']!.text.trim();
+        if (v.defaultPort > 0 && (port.isEmpty || port == '0' || Transport.values.any((x) => '${x.defaultPort}' == port))) c['port']!.text = '${v.defaultPort}';
+        t.transport = v;
+      });
+
+  /// What writing the settings in the chosen file would give, tried on the file of this PC. (true: fine)
+  (bool, String) _tryConfig() {
+    final rel = SiteConfig.clean(c['siteConfig']!.text), pr = widget.project;
+    if (rel.isEmpty) return (false, tr('Choose the file where the site reads its database settings.'));
+    if (!typedDb.isSet) return (false, tr('Type the name of the database first.'));
+    final kept = Patterns(pr.keep).matches(rel);
+    final f = File(PackageBuilder.localPathOf(pr, widget.target, rel));
+    final own = tr('This file is kept on the target: its own copy is changed there, only for these settings.');
+    if (!f.existsSync() && kept) return (true, own);
+    try {
+      SiteConfig.build(rel, f.existsSync() ? f.readAsBytesSync() : null, typedDb, pr.folder);
+      return (true, kept ? own : f.existsSync() ? tr('Ready: host, database, user and password are changed in the copy that is sent.') : tr('This file does not exist yet: it is created on the target.'));
+    } on SiteConfigError catch (e) {
+      return kept ? (true, own) : (false, e.message);
+    } on FileSystemException {
+      return (false, tr('This file could not be read.'));
+    }
+  }
 
   /// What is on the screen into the target (an empty name keeps the previous one; an address that is not complete
   /// yet is kept as typed: the target page says what is still missing).
@@ -405,13 +490,161 @@ class _TargetSettingsState extends State<TargetSettings> with AutoSave {
       ..privateDir = c['privateDir']!.text.trim().isEmpty ? '.deploy' : c['privateDir']!.text.trim()
       ..db = autoDb
           ? DbSettings(host: 'localhost', user: '')
-          : DbSettings(host: c['dbHost']!.text.trim(), port: c['dbPort']!.text.trim(), name: c['dbName']!.text.trim(), user: c['dbUser']!.text.trim(), pass: c['dbPass']!.text)
+          : typedDb
+      ..siteConfig = !autoDb && writeConfig ? SiteConfig.clean(c['siteConfig']!.text) : ''
       ..environment = t.environment
       ..files = [for (final f in t.files) if (f.local.trim().isNotEmpty && f.remote.trim().isNotEmpty) f]
       ..agentName = t.agentName
       ..token = t.token;
     widget.app.errors.remove(widget.target.id);
   }
+
+  Widget _transferBlock(bool remote, Ty ty) {
+    final ftp = const {Transport.ftp, Transport.ftpes, Transport.ftps}.contains(t.transport);
+    final byHand = t.transport == Transport.agentOnly;
+    return FormBlock(
+      title: tr('Sending the files'),
+      description: tr('The way from this PC to the project folder of the target. Your host\'s panel gives these settings.'),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        OptionGrid([
+          OptionTile(key: const ValueKey('via-ftp'), icon: Icons.cloud_upload_outlined, title: 'FTP', text: tr('Most web hosts'), on: ftp, onTap: () => ftp ? null : _transport(Transport.ftp)),
+          OptionTile(key: const ValueKey('via-sftp'), icon: Icons.terminal, title: 'SFTP', text: tr('A server reached by SSH'), on: t.transport == Transport.sftp, onTap: () => _transport(Transport.sftp)),
+          OptionTile(key: const ValueKey('via-folder'), icon: Icons.folder_outlined, title: tr('Folder'), text: tr('This PC or a network share'), on: t.transport == Transport.folder, onTap: () => _transport(Transport.folder)),
+          OptionTile(key: const ValueKey('via-hand'), icon: Icons.language, title: tr('Web address only'), text: tr('You copy the agent there once'), on: byHand, onTap: () => _transport(Transport.agentOnly)),
+        ]),
+        const SizedBox(height: 16),
+        ListenableBuilder(
+          listenable: whereTyped,
+          builder: (context, _) {
+            final folder = c['remotePath']!.text.trim(), host = c['host']!.text.trim();
+            final to = byHand ? (t.hasUrl ? t.baseUrl : '…') : remote ? '${host.isEmpty ? '…' : host}  ${folder.isEmpty ? '/' : folder}' : (folder.isEmpty ? '…' : folder);
+            return Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(color: ty.p.sunken, borderRadius: BorderRadius.circular(6), border: Border.all(color: ty.p.rule)),
+              child: RouteLine(tr('This PC'), to),
+            );
+          },
+        ),
+        if (remote) ...[
+          const SizedBox(height: 16),
+          FieldRow([
+            Field(tr('Host'), c['host']!, monospace: true, placeholder: 'ftp.example.com'),
+            if (ftp)
+              Choice<Transport>(tr('Encryption'),
+                  value: t.transport,
+                  items: [(Transport.ftp, tr('None'), true), (Transport.ftpes, tr('Explicit TLS (FTPES)'), true), (Transport.ftps, tr('Implicit TLS (FTPS)'), true)],
+                  onChanged: _transport),
+            Field(tr('Port'), c['port']!, monospace: true),
+          ], widths: ftp ? const [-1, 200, 90] : const [-1, 90]),
+          const SizedBox(height: 16),
+          FieldRow([Field(tr('User'), c['user']!), SecretField(tr('Password'), c['pass']!)]),
+        ],
+        if (!byHand) ...[
+          const SizedBox(height: 16),
+          Field(remote ? tr('Project folder on the server') : tr('Project folder (Windows path)'), c['remotePath']!,
+              monospace: true,
+              placeholder: remote ? '/public_html' : r'\\server\www\app',
+              help: remote ? tr('Where the project is (or will be): /public_html for a domain, /public_html/app for a sub-folder…') : tr('This PC or a network share writable by your Windows account.'),
+              suffix: remote
+                  ? null
+                  : fieldButton(Icons.folder_open_outlined, tr('Browse'), () async {
+                      final d = await pickFolder(initial: c['remotePath']!.text.trim(), title: tr('Project folder of the target'));
+                      if (d != null) c['remotePath']!.text = d;
+                    })),
+        ],
+        const SizedBox(height: 16),
+        Field(tr('Private folder of the agent'), c['privateDir']!,
+            monospace: true, help: tr('Relative to the project folder. "../.deploy-app" keeps backups outside the web root (recommended when possible).')),
+        const SizedBox(height: 16),
+        TryButton(byHand ? tr('Test the agent') : tr('Test the connection'),
+            key: const ValueKey('try-transfer'), enabled: !widget.app.busy, attempt: () => Operations(widget.app.settings, Journal()).tryTransfer(typed())),
+      ]),
+    );
+  }
+
+  Widget _databaseBlock(Ty ty) => FormBlock(
+        title: tr('Database on the target'),
+        description: tr('Used by migrations, synced tables, backups and copies, and by the site itself if you tick the last box.'),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          OptionGrid(min: 240, [
+            OptionTile(
+                key: const ValueKey('db-typed'),
+                icon: Icons.edit_outlined,
+                title: tr('Type the settings here'),
+                text: tr('No .env or config copy to prepare'),
+                on: !autoDb,
+                onTap: () => setState(() {
+                      autoDb = false;
+                      if (!widget.target.db.isSet && c['siteConfig']!.text.isEmpty && (found ?? const []).isNotEmpty) {
+                        c['siteConfig']!.text = found!.first;
+                        writeConfig = true;
+                      }
+                    })),
+            OptionTile(
+                key: const ValueKey('db-auto'),
+                icon: Icons.manage_search,
+                title: tr('Read them on the target'),
+                text: tr('From its .env, wp-config.php or config/*.php'),
+                on: autoDb,
+                onTap: () => setState(() => autoDb = true)),
+          ]),
+          if (!autoDb) ...[
+            const SizedBox(height: 16),
+            FieldRow([Field(tr('Host'), c['dbHost']!, monospace: true), Field(tr('Port'), c['dbPort']!, monospace: true)], widths: const [-1, 90]),
+            const SizedBox(height: 16),
+            FieldRow([
+              Field(tr('Database'), c['dbName']!, monospace: true),
+              Field(tr('User'), c['dbUser']!, monospace: true),
+              SecretField(tr('Password'), c['dbPass']!),
+            ]),
+            const SizedBox(height: 16),
+            TryButton(tr('Test the database'), key: const ValueKey('try-database'), enabled: !widget.app.busy, attempt: () {
+              final x = typed();
+              if (!x.db.isSet) throw AgentError(tr('Type the name of the database first.'));
+              return Operations(widget.app.settings, Journal()).tryDatabase(x);
+            }),
+            const SizedBox(height: 16),
+            Divider(height: 1, color: ty.p.rule),
+            const SizedBox(height: 12),
+            CheckLine(tr('Also write them in the config file of the site'),
+                key: const ValueKey('write-config'),
+                value: writeConfig,
+                onChanged: (v) => setState(() {
+                      writeConfig = v;
+                      if (v && c['siteConfig']!.text.isEmpty) c['siteConfig']!.text = found?.firstOrNull ?? '';
+                    }),
+                help: tr('At each deployment the copy sent to the target gets these settings. The file on this PC never changes.')),
+            if (writeConfig)
+              Padding(
+                padding: const EdgeInsets.only(left: 32, top: 12),
+                child: ListenableBuilder(
+                  listenable: Listenable.merge([configTyped, redraw]),
+                  builder: (context, _) {
+                    final (ok, said) = _tryConfig();
+                    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                      Field(tr('Config file of the site'), c['siteConfig']!,
+                          key: const ValueKey('site-config'),
+                          monospace: true,
+                          placeholder: 'config/db.php, .env…',
+                          suffix: (found ?? const []).isEmpty
+                              ? null
+                              : MenuAnchor(
+                                  builder: (_, m, _) => fieldButton(Icons.expand_more, tr('Files found in the project'), () => m.isOpen ? m.close() : m.open()),
+                                  menuChildren: [for (final f in found!) MenuItemButton(onPressed: () => c['siteConfig']!.text = f, child: Text(f, style: ty.mono(size: 13)))],
+                                )),
+                      const SizedBox(height: 8),
+                      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        Icon(ok ? Icons.check_circle : Icons.error_outline, size: 16, color: ok ? ty.p.added : ty.p.removed),
+                        const SizedBox(width: 8),
+                        Expanded(child: Text(said, style: ty.small.copyWith(color: ok ? null : ty.p.removed))),
+                      ]),
+                    ]);
+                  },
+                ),
+              ),
+          ],
+        ]),
+      );
 
   Future<void> _remove() async {
     flushQuietly(); // what was just typed goes with it, and comes back with "Undo"
@@ -455,62 +688,8 @@ class _TargetSettingsState extends State<TargetSettings> with AutoSave {
                 onChanged: (v) => setState(() => t.environment = v)),
           ], widths: const [200, -1, 170]),
         ),
-        FormBlock(
-          title: tr('File transfer'),
-          description: tr('How the files reach the target.'),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Choice<Transport>(
-              tr('Transport'),
-              value: t.transport,
-              items: [for (final x in Transport.values) (x, x.label, true)],
-              onChanged: (v) => setState(() {
-                t.transport = v;
-                if (v.defaultPort > 0) c['port']!.text = '${v.defaultPort}';
-              }),
-            ),
-            if (remote) ...[
-              const SizedBox(height: 14),
-              FieldRow([
-                Field(tr('Host'), c['host']!, monospace: true, placeholder: 'ftp.example.com'),
-                Field(tr('Port'), c['port']!, monospace: true),
-              ], widths: const [-1, 90]),
-              const SizedBox(height: 14),
-              FieldRow([Field(tr('User'), c['user']!), Field(tr('Password'), c['pass']!, obscure: !showPass)]),
-            ],
-            if (t.transport != Transport.agentOnly) ...[
-              const SizedBox(height: 14),
-              Field(remote ? tr('Project folder on the server') : tr('Project folder (Windows path)'), c['remotePath']!,
-                  monospace: true,
-                  placeholder: remote ? '/public_html' : r'\\server\www\app',
-                  help: remote ? tr('Where the project is (or will be): /public_html for a domain, /public_html/app for a sub-folder…') : tr('This PC or a network share writable by your Windows account.')),
-            ],
-            const SizedBox(height: 14),
-            Field(tr('Agent private folder'), c['privateDir']!,
-                monospace: true, help: tr('Relative to the project folder. "../.deploy-app" keeps backups outside the web root (recommended when possible).')),
-          ]),
-        ),
-        FormBlock(
-          title: tr('Database on the target'),
-          description: tr('Used by migrations, synced tables, backups and copies.'),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            CheckLine(tr('Detect it from the project on the target'),
-                value: autoDb,
-                onChanged: (v) => setState(() => autoDb = v),
-                help: tr('.env (Laravel…), wp-config.php (WordPress), or define(\'DB_NAME\', …) in config/*.php')),
-            if (!autoDb) ...[
-              const SizedBox(height: 14),
-              FieldRow([Field(tr('Host'), c['dbHost']!, monospace: true), Field(tr('Port'), c['dbPort']!, monospace: true)], widths: const [-1, 90]),
-              const SizedBox(height: 14),
-              FieldRow([
-                Field(tr('Database'), c['dbName']!, monospace: true),
-                Field(tr('User'), c['dbUser']!, monospace: true),
-                Field(tr('Password'), c['dbPass']!, obscure: !showPass),
-              ]),
-            ],
-            const SizedBox(height: 8),
-            CheckLine(tr('Show passwords'), value: showPass, onChanged: (v) => setState(() => showPass = v)),
-          ]),
-        ),
+        _transferBlock(remote, ty),
+        _databaseBlock(ty),
         FormBlock(
           title: tr('Files of this target only'),
           description: tr('A different config for this target: a file of this PC sent under another name, only here, even over a kept file. E.g. config/app.local.hostinger.php → config/app.local.php, or .env.production → .env. The file of this PC is never sent as itself.'),

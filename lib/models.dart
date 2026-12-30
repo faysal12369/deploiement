@@ -103,6 +103,8 @@ class Target {
     this.lastAction = '',
     this.cloneOf = '',
     this.environment = '',
+    this.siteConfig = '',
+    this.zipBefore = true,
     List<String>? backupExclude,
   })  : agentName = agentName ?? 'deploy-agent-${randomHex(6)}.php',
         token = token ?? randomHex(32),
@@ -135,6 +137,8 @@ class Target {
   String lastAction;
   String cloneOf; // name of the target this one is a copy of (a clone on this PC), '' otherwise
   String environment; // production | staging | test | development, '' = not said
+  String siteConfig; // the site's config file where [db] is written at each deployment (config/db.php, .env…), '' = none
+  bool zipBefore; // a complete backup of the target on this PC, as one ZIP, before each deployment
   List<String> backupExclude; // files left out of the backups brought to this PC
 
   static const environments = ['production', 'staging', 'test', 'development'];
@@ -182,7 +186,7 @@ class Target {
         'agentName': agentName, 'token': secrets ? Secret.encrypt(token) : '',
         'db': secrets ? db.toJson() : (db.toJson()..['pass'] = ''),
         'files': files.map((f) => f.toJson()).toList(), 'lastAction': lastAction, 'cloneOf': cloneOf,
-        'environment': environment, 'backupExclude': backupExclude,
+        'environment': environment, 'siteConfig': siteConfig, 'zipBefore': zipBefore, 'backupExclude': backupExclude,
       };
 
   factory Target.fromJson(Map<String, dynamic> j) {
@@ -205,6 +209,8 @@ class Target {
       lastAction: j['lastAction'] as String? ?? '',
       cloneOf: j['cloneOf'] as String? ?? '',
       environment: j['environment'] as String? ?? '',
+      siteConfig: j['siteConfig'] as String? ?? '',
+      zipBefore: j['zipBefore'] != false,
       backupExclude: (j['backupExclude'] as List?)?.map((x) => '$x').toList(),
     );
   }
@@ -313,13 +319,15 @@ class AppSettings {
   String language = 'en'; // en | fr
   String phpPath = ''; // empty: auto-detected
   String backupFolder = ''; // where the backups of the targets are kept on this PC; empty: Store.backups
+  bool filesBothSides = true; // the file manager shows this PC next to the target
   final alerts = AlertSettings();
 
-  Map<String, dynamic> toJson() => {'language': language, 'phpPath': phpPath, 'backupFolder': backupFolder, 'alerts': alerts.toJson()};
+  Map<String, dynamic> toJson() => {'language': language, 'phpPath': phpPath, 'backupFolder': backupFolder, 'filesBothSides': filesBothSides, 'alerts': alerts.toJson()};
   void read(Map<String, dynamic> j) {
     language = j['language'] as String? ?? language;
     phpPath = j['phpPath'] as String? ?? '';
     backupFolder = j['backupFolder'] as String? ?? '';
+    filesBothSides = j['filesBothSides'] != false;
     alerts.read((j['alerts'] as Map?)?.cast<String, dynamic>() ?? {});
   }
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.2.0 — 2026-12-30
+
+- **Database settings of a target** typed in the app can also be written in the site's own config file (`.env`,
+  `wp-config.php`, `define()`, variables, arrays…) in the copy that is sent. The file of this PC never changes; the
+  comparison hides the passwords; a file the app does not understand is refused before anything is sent.
+- **Backup on this PC before each deployment**: the version online (files, kept ones and uploads too, and database) as one
+  ZIP, ticked in the Deploy window. If it fails, nothing is deployed. Files that hold passwords are not put in it.
+- **Files** tab: this PC and the target side by side, in the same folder, with a mark on what differs; arrows or drag
+  and drop to send or bring files. Nothing is replaced without asking; on this PC the old file goes to the Recycle Bin.
+- **Settings of a target** redrawn: the ways of sending as cards, a button to test the connection and one to test the
+  database, each without leaving the page.
+- While files are sent: the stages, the size, the speed and the time left.
+- Choosing a folder or a file opens the current Windows window instead of the old folder tree.
+- A kept file the app writes itself (a config, a file of this target only) is now in the backup made on the target
+  before the deployment.
+
 ## 1.1.0 — 2026-12-30
 
 - **Backups** tab of a target: export its database (`.sql`) or its database and files (`.zip` with a manifest and

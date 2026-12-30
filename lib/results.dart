@@ -106,9 +106,10 @@ class TableChange {
 /// What one deployment did. Saved even when it failed (with where it stopped).
 /// What a deployment sends: the files, the structure (the migrations), the data (the synced tables). All by default.
 class DeployParts {
-  const DeployParts({this.files = true, this.structure = true, this.data = true, this.github = false});
+  const DeployParts({this.files = true, this.structure = true, this.data = true, this.github = false, this.zip = false});
   final bool files, structure, data;
   final bool github; // after the deployment, the code is committed and sent to the project's GitHub branch
+  final bool zip; // before the deployment, a complete backup of the target on this PC, as one ZIP
   bool get all => files && structure && data;
 
   /// "Files + Structure + Data", only the chosen ones.
@@ -136,6 +137,7 @@ class DeployResult {
   List<SyncResult> sync = [];
   List<TableChange> tables = []; // structure of the chosen tables
   List<String> backups = [];
+  String zip = ''; // the complete backup made on this PC just before, '' = none
   int missingAfter = 0; // tables / columns still missing in the target database after the migrations
   DeployParts parts = const DeployParts();
   String git = ''; // "branch commit" sent to GitHub
@@ -149,7 +151,7 @@ class DeployResult {
         'new': newFiles.take(500).toList(), 'changed': changedFiles.take(500).toList(), 'removed_files': removedFiles.take(500).toList(),
         'written': written, 'removed': removed, 'same': same,
         'migrations': [for (final (n, s) in migrations) [n, s]], 'baseline': baseline,
-        'sync': [for (final s in sync) s.toJson(maxRows: 50)], 'backups': backups, 'missing_after': missingAfter,
+        'sync': [for (final s in sync) s.toJson(maxRows: 50)], 'backups': backups, 'zip': zip, 'missing_after': missingAfter,
         'tables': [for (final t in tables) t.toJson()],
         'parts': parts.toJson(), 'git': git, 'git_error': gitError,
       };
@@ -171,6 +173,7 @@ class DeployResult {
       ..baseline = (j['baseline'] as num?)?.toInt() ?? 0
       ..sync = [for (final s in (j['sync'] as List? ?? [])) SyncResult.from((s as Map).cast<String, dynamic>())]
       ..backups = l('backups')
+      ..zip = '${j['zip'] ?? ''}'
       ..missingAfter = (j['missing_after'] as num?)?.toInt() ?? 0
       ..tables = [for (final t in (j['tables'] as List? ?? [])) TableChange.from((t as Map).cast<String, dynamic>())]
       ..parts = DeployParts.fromJson(j['parts'])

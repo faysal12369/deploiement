@@ -547,6 +547,175 @@ class CheckLine extends StatelessWidget {
   }
 }
 
+/// One choice among several, on a line.
+class RadioLine extends StatelessWidget {
+  const RadioLine(this.label, {super.key, this.help, required this.on, required this.onTap, this.enabled = true});
+  final String label;
+  final String? help;
+  final bool on, enabled;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    return Semantics(
+      checked: on,
+      inMutuallyExclusiveGroup: true,
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Icon(on ? Icons.radio_button_checked : Icons.radio_button_off, size: 18, color: !enabled ? ty.p.field : (on ? ty.p.accent : ty.p.faint)),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(label, style: enabled ? ty.body : ty.body.copyWith(color: ty.p.faint)),
+                if (help != null) Text(help!, style: ty.small),
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// A choice shown whole: what it is, what it is for. The one taken has the accent around it.
+class OptionTile extends StatelessWidget {
+  const OptionTile({super.key, required this.icon, required this.title, required this.text, required this.on, required this.onTap});
+  final IconData icon;
+  final String title, text;
+  final bool on;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    final p = ty.p;
+    return Semantics(
+      checked: on,
+      inMutuallyExclusiveGroup: true,
+      button: true,
+      child: Material(
+        color: on ? p.accent.withValues(alpha: .07) : p.surface,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6), side: BorderSide(color: on ? p.accent : p.field, width: on ? 1.5 : 1)),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Icon(icon, size: 18, color: on ? p.accent : p.muted),
+                const SizedBox(width: 8),
+                Expanded(child: Text(title, style: ty.strong, overflow: TextOverflow.ellipsis)),
+              ]),
+              const SizedBox(height: 4),
+              Text(text, style: ty.small),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Tiles of the same height, side by side when they fit, else [min] or less wide on several lines.
+class OptionGrid extends StatelessWidget {
+  const OptionGrid(this.children, {super.key, this.min = 160});
+  final List<Widget> children;
+  final double min;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, c) {
+        const gap = 8.0;
+        var per = ((c.maxWidth + gap) / (min + gap)).floor().clamp(1, children.length);
+        if (children.length == 4 && per == 3) per = 2;
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          for (var i = 0; i < children.length; i += per)
+            Padding(
+              padding: EdgeInsets.only(top: i == 0 ? 0 : gap),
+              child: IntrinsicHeight(
+                child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                  for (var j = 0; j < per; j++) ...[
+                    if (j > 0) const SizedBox(width: gap),
+                    Expanded(child: i + j < children.length ? children[i + j] : const SizedBox()),
+                  ],
+                ]),
+              ),
+            ),
+        ]);
+      });
+}
+
+/// A password: hidden, shown while its eye is open.
+class SecretField extends StatefulWidget {
+  const SecretField(this.label, this.controller, {super.key});
+  final String label;
+  final TextEditingController controller;
+  @override
+  State<SecretField> createState() => _SecretFieldState();
+}
+
+class _SecretFieldState extends State<SecretField> {
+  bool shown = false;
+  @override
+  Widget build(BuildContext context) => Field(widget.label, widget.controller,
+      obscure: !shown,
+      suffix: fieldButton(shown ? Icons.visibility_off_outlined : Icons.visibility_outlined, shown ? tr('Hide the password') : tr('Show the password'), () => setState(() => shown = !shown)));
+}
+
+/// A button that tries settings, and what it found next to it.
+class TryButton extends StatefulWidget {
+  const TryButton(this.label, {super.key, required this.attempt, this.enabled = true});
+  final String label;
+  final Future<String> Function() attempt; // what it says when it works; an error when it does not
+  final bool enabled;
+  @override
+  State<TryButton> createState() => _TryButtonState();
+}
+
+class _TryButtonState extends State<TryButton> {
+  bool running = false;
+  bool? ok;
+  String said = '';
+
+  Future<void> _go() async {
+    setState(() {
+      running = true;
+      ok = null;
+      said = tr('Trying…');
+    });
+    try {
+      said = await widget.attempt();
+      ok = true;
+    } catch (e) {
+      said = '$e'.split('\n').first;
+      ok = false;
+    }
+    if (mounted) setState(() => running = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ty = Ty.of(context);
+    final p = ty.p;
+    return Row(children: [
+      OutlinedButton(onPressed: widget.enabled && !running ? _go : null, child: Text(widget.label)),
+      const SizedBox(width: 12),
+      if (running)
+        const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+      else if (ok != null)
+        Icon(ok! ? Icons.check_circle : Icons.error_outline, size: 16, color: ok! ? p.added : p.removed),
+      const SizedBox(width: 8),
+      Expanded(child: SelectableText(said, style: ty.small.copyWith(color: ok == false ? p.removed : null))),
+    ]);
+  }
+}
+
 /// The state of a target as a dot: green (answers), red (failed), hollow (not tested).
 class StatusMark extends StatelessWidget {
   const StatusMark(this.health, {super.key, this.size = 8, this.withText = false});

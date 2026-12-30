@@ -1,9 +1,11 @@
+// The files of this PC and those of a target side by side: files_local.dart is the left side, this file the right one.
 // The files of a target, like the Windows Explorer: folders, path, back and forward, search, sorting, selection with
 // the mouse and the keyboard, drag and drop (inside the list, and from the Explorer), send, download, rename, move,
 // a bin. The agent limits it to the project folder; its own files and the ones that hold secrets cannot be opened.
 import 'dart:async';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -19,6 +21,8 @@ import 'pickers.dart';
 import 'target_frame.dart';
 import 'theme.dart';
 import 'widgets.dart';
+
+part 'files_local.dart';
 
 /// A file or a folder of the target.
 class RemoteEntry {
@@ -75,41 +79,35 @@ class FilesPage extends StatefulWidget {
 
   /// Tests answer instead of the agent.
   static Future<Map<String, dynamic>> Function(String action, Map<String, dynamic> params)? testAgent;
+  static Future<Map<String, dynamic>> Function(Map<String, String> sums)? testCompare;
   static final _last = <String, String>{}; // the folder left open, per target
 
   @override
   State<FilesPage> createState() => _FilesPageState();
 }
 
-class _FilesPageState extends State<FilesPage> {
+class _FilesPageState extends State<FilesPage> with _Rows {
   static const _drop = MethodChannel('deploiement/drop');
 
   AppState get app => widget.app;
   Target get t => widget.target;
   String path = '';
-  List<RemoteEntry> entries = [];
   final back = <String>[], forward = <String>[];
-  SortBy by = SortBy.name;
-  bool down = false, loading = false, ready = false, writable = true, cut = false;
+  bool loading = false, ready = false, writable = true, cut = false;
   String? error, root;
-  final selected = <String>{}; // paths
-  String? cursor, anchor; // the row of the keyboard, the start of a range
   final search = TextEditingController();
   String? found; // what the list is the result of a search for
   Timer? _later;
-  final focus = FocusNode(debugLabel: 'files'), searchFocus = FocusNode();
-  final scroll = ScrollController();
+  final searchFocus = FocusNode();
   final menu = MenuController();
-  DateTime _clicked = DateTime(0);
-  String _clickedPath = '';
+  late final pc = LocalSide(widget.project.folder.trim());
+  var pcMarks = <String, SideMark>{}, targetMarks = <String, SideMark>{}; // name → what differs from the other side
+  int _comparing = 0, _pcRead = -1;
+  bool both = false; // the two sides are on the screen
   int _asked = 0; // only the last request is shown
-
-  static const rowHeight = 34.0;
 
   bool get idle => !app.busy && t.missingSettings().isEmpty;
   bool get canChange => idle && ready && !loading;
-  List<RemoteEntry> get chosen => [for (final e in entries) if (selected.contains(e.path)) e];
-
   @override
   void initState() {
     super.initState();
@@ -118,6 +116,7 @@ class _FilesPageState extends State<FilesPage> {
       if (c.method == 'files' && mounted) await _send([for (final x in c.arguments as List) '$x'], path);
     });
     _drop.invokeMethod<void>('accept', true).catchError((_) {});
+    pc.addListener(_pcMoved);
     if (idle) _load();
   }
 
@@ -127,9 +126,10 @@ class _FilesPageState extends State<FilesPage> {
     _drop.setMethodCallHandler(null);
     _later?.cancel();
     search.dispose();
-    focus.dispose();
     searchFocus.dispose();
-    scroll.dispose();
+    pc
+      ..removeListener(_pcMoved)
+      ..dispose();
     super.dispose();
   }
 
@@ -180,9 +180,151 @@ class _FilesPageState extends State<FilesPage> {
       selected.clear();
     }
     setState(() => loading = false);
+    unawaited(_compare());
   }
 
-  void _open(String to, {bool remember = true}) {
+  // ---------------------------------------------------------------------------------------------------------------
+  //  The two sides
+  // ---------------------------------------------------------------------------------------------------------------
+
+  /// A folder was opened on the PC: the same one on the target, while both are linked.
+  void _pcMoved() {
+    final rel = pc.relative;
+    if (pc.version == _pcRead) return; // only the selection changed
+    _pcRead = pc.version;
+    if (pc.linked && rel != null && rel != path && idle) {
+      _open(rel, follow: false);
+    } else {
+      unawaited(_compare());
+    }
+  }
+
+  /// Which files of the two open folders are not the same: by size, then by content (SHA-1) when the sizes agree.
+  Future<void> _compare() async {
+    final n = ++_comparing;
+    final here = pc.relative;
+    if (here == null || here != path || found != null || loading || !ready || error != null || !pc.there) {
+      if (pcMarks.isEmpty && targetMarks.isEmpty) return;
+      return setState(() => pcMarks = targetMarks = {});
+    }
+    final a = {for (final e in pc.entries) e.name: e}, b = {for (final e in entries) e.name: e};
+    final left = <String, SideMark>{}, right = <String, SideMark>{};
+    final unsure = <String>[];
+    var bytes = 0;
+    for (final e in a.values) {
+      final o = b[e.name];
+      if (o == null) {
+        left[e.name] = SideMark.alone;
+      } else if (!e.folder && !o.folder && e.size != o.size) {
+        left[e.name] = right[e.name] = SideMark.differs;
+      } else if (!e.folder && !o.folder && !o.secret && unsure.length < 400 && (bytes += e.size) < 48 * 1024 * 1024) {
+        unsure.add(e.name);
+      }
+    }
+    for (final e in b.values) {
+      if (!a.containsKey(e.name)) right[e.name] = SideMark.alone;
+    }
+    setState(() {
+      pcMarks = left;
+      targetMarks = right;
+    });
+    if (unsure.isEmpty || FilesPage.testAgent != null && FilesPage.testCompare == null) return;
+    try {
+      final sums = <String, String>{};
+      for (final x in unsure) {
+        final f = File(a[x]!.path);
+        sums[_in(path, x)] = '${FilesPage.testCompare != null ? sha1.convert(f.readAsBytesSync()) : await sha1.bind(f.openRead()).first}';
+        if (!mounted || n != _comparing) return;
+      }
+      final r = await (FilesPage.testCompare ?? (files) => _ask('compare', {'files': files, 'keep': const <String>[], 'force': files.keys.toList()}))(sums);
+      if (!mounted || n != _comparing) return;
+      setState(() {
+        for (final x in (r['differ'] as List? ?? const [])) {
+          pcMarks[p.posix.basename('$x')] = targetMarks[p.posix.basename('$x')] = SideMark.differs;
+        }
+      });
+    } catch (_) {} // only a mark: the sizes already told most of it
+  }
+
+  /// Files and folders of the target into a folder of this PC. What is there already is asked about, once; a file
+  /// that is replaced goes to the Recycle Bin of Windows.
+  Future<void> _bring(List<String> paths, String to) async {
+    if (!canChange || paths.isEmpty) return;
+    if (to.isEmpty || !Directory(to).existsSync()) {
+      app.notify(tr('Open a folder of this PC on the left first.'), severity: Severity.info);
+      return;
+    }
+    final known = {for (final e in entries) e.path: e};
+    final files = <(String, String)>[]; // target path, path on this PC
+    final secrets = <String>[];
+    final odd = RegExp(r'[<>:"|?*\\\x00-\x1f]|[ .]$'); // Windows cannot have these names, or they would lead elsewhere
+    try {
+      Future<void> take(RemoteEntry e, String into) async {
+        if (e.link) return;
+        if (odd.hasMatch(e.name) || e.name.contains('/')) throw StateError(tr('Windows cannot have a file named "{name}".', {'name': e.name}));
+        if (e.secret) {
+          secrets.add(e.path);
+          return;
+        }
+        if (!e.folder) return files.add((e.path, '$into/${e.name}'));
+        final r = await _ask('fs_list', {'path': e.path});
+        for (final x in r['entries'] as List) {
+          await take(RemoteEntry(e.path, (x as Map).cast<String, dynamic>()), '$into/${e.name}');
+        }
+      }
+
+      for (final x in paths) {
+        if (known[x] case final e?) await take(e, to);
+      }
+    } catch (e) {
+      app.notify(tr('Refused'), text: '$e'.replaceFirst('Bad state: ', '').split('\n').first, severity: Severity.error);
+      return;
+    }
+    if (!mounted) return;
+    if (files.isEmpty) {
+      app.notify(secrets.isEmpty ? tr('No file in it.') : tr('This file holds secrets of the site (passwords, keys): it is neither shown nor changed here.'), severity: Severity.info);
+      return;
+    }
+    final same = {for (final f in files) if (FileSystemEntity.typeSync(f.$2) != FileSystemEntityType.notFound) f.$2};
+    var replace = false;
+    if (same.isNotEmpty) {
+      final a = await showSheet<bool>(
+        context,
+        title: pl(same.length, '{n} file is already on this PC', '{n} files are already on this PC', '{n} fichier existe déjà sur ce PC', '{n} fichiers existent déjà sur ce PC'),
+        body: (ctx, _) => Text('${same.take(10).join('\n')}${same.length > 10 ? '\n…' : ''}\n\n${tr('The files replaced go to the Recycle Bin of Windows.')}'),
+        actions: (ctx, _) => [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Cancel'))),
+          OutlinedButton(key: const ValueKey('pc-skip'), onPressed: () => Navigator.pop(ctx, false), child: Text(tr('Skip them'))),
+          FilledButton(key: const ValueKey('pc-replace'), onPressed: () => Navigator.pop(ctx, true), child: Text(tr('Replace'))),
+        ],
+      );
+      if (a == null) return;
+      replace = a;
+    }
+    final todo = [for (final f in files) if (replace || !same.contains(f.$2)) f];
+    final done = await app.run(t, (o) async {
+      o.log.step(tr('Files of "{name}" to this PC', {'name': t.name}));
+      for (final (i, (from, dest)) in todo.indexed) {
+        final part = File('$dest.part');
+        part.parent.createSync(recursive: true);
+        try {
+          await o.fetchFile(t, from, part, onBytes: (n, total) => o.log.sending('${i + 1} / ${todo.length}  ·  ${p.posix.basename(from)}', n, total, down: true));
+          if (File(dest).existsSync() && !await toRecycleBin([dest])) throw StateError(tr('{file} could not be put in the Recycle Bin: it was not replaced.', {'file': dest}));
+          part.renameSync(dest);
+        } finally {
+          if (part.existsSync()) part.deleteSync();
+        }
+      }
+      if (secrets.isNotEmpty) o.log.warn(tr('Left on the target, they hold secrets: {list}', {'list': secrets.join(', ')}));
+      o.log.ok(pl(todo.length, '{n} file brought to this PC', '{n} files brought to this PC', '{n} fichier ramené sur ce PC', '{n} fichiers ramenés sur ce PC'));
+      return true;
+    }, canStop: true);
+    app.activityOpen = false;
+    if (done == true) app.notify(pl(todo.length, '{n} file brought to this PC', '{n} files brought to this PC', '{n} fichier ramené sur ce PC', '{n} fichiers ramenés sur ce PC'), text: to);
+    pc.read(select: [for (final x in paths) '$to/${p.posix.basename(x)}']);
+  }
+
+  void _open(String to, {bool remember = true, bool follow = true}) {
     if (to == path && found == null) return;
     if (remember) {
       back.add(path);
@@ -194,6 +336,7 @@ class _FilesPageState extends State<FilesPage> {
     cursor = anchor = null;
     if (scroll.hasClients) scroll.jumpTo(0);
     _load();
+    if (follow && pc.linked) pc.follow(to);
   }
 
   void _goBack() {
@@ -231,82 +374,32 @@ class _FilesPageState extends State<FilesPage> {
     });
   }
 
-  void _sort(SortBy b) => setState(() {
-        down = by == b ? !down : b == SortBy.date || b == SortBy.size; // newest and biggest first
-        by = b;
-        sortEntries(entries, by, down);
-      });
-
   // ---------------------------------------------------------------------------------------------------------------
   //  Selection
   // ---------------------------------------------------------------------------------------------------------------
 
-  static bool get _ctrl => HardwareKeyboard.instance.isControlPressed;
-  static bool get _shift => HardwareKeyboard.instance.isShiftPressed;
-
-  void _pick(RemoteEntry e, {bool toggle = false, bool range = false}) => setState(() {
-        if (range && anchor != null) {
-          final a = entries.indexWhere((x) => x.path == anchor), b = entries.indexOf(e);
-          selected.clear();
-          if (a >= 0) selected.addAll([for (final x in entries.sublist(a < b ? a : b, (a < b ? b : a) + 1)) x.path]);
-        } else if (toggle) {
-          selected.contains(e.path) ? selected.remove(e.path) : selected.add(e.path);
-          anchor = e.path;
-        } else {
-          selected
-            ..clear()
-            ..add(e.path);
-          anchor = e.path;
-        }
-        cursor = e.path;
-      });
-
-  void _press(RemoteEntry e) {
-    focus.requestFocus();
-    final now = DateTime.now();
-    final twice = _clickedPath == e.path && now.difference(_clicked).inMilliseconds < 450 && !_ctrl && !_shift;
-    _clicked = twice ? DateTime(0) : now;
-    _clickedPath = e.path;
-    if (twice) return _enter(e);
-    if (_ctrl || _shift) return _pick(e, toggle: _ctrl, range: _shift);
-    _pick(e);
-  }
-
+  @override
   void _enter(RemoteEntry e) => e.folder ? (e.link ? app.notify(tr('A link leads outside: it is not followed.'), severity: Severity.info) : _open(e.path)) : _preview(e);
-
-  void _all() => setState(() => selected.addAll([for (final e in entries) e.path]));
-  void _none() => setState(selected.clear);
-
-  void _move1(int step, {bool range = false}) {
-    if (entries.isEmpty) return;
-    final at = entries.indexWhere((e) => e.path == cursor);
-    final i = (at < 0 ? (step > 0 ? 0 : entries.length - 1) : at + step).clamp(0, entries.length - 1);
-    _pick(entries[i], range: range);
-    if (!scroll.hasClients) return;
-    final top = i * rowHeight, view = scroll.position.viewportDimension;
-    if (top < scroll.offset) scroll.jumpTo(top);
-    if (top + rowHeight > scroll.offset + view) scroll.jumpTo(top + rowHeight - view);
-  }
 
   KeyEventResult _key(FocusNode n, KeyEvent e) {
     if (e is KeyUpEvent || searchFocus.hasFocus) return KeyEventResult.ignored;
     final k = e.logicalKey;
-    final page = scroll.hasClients ? (scroll.position.viewportDimension / rowHeight).floor() : 10;
+    final page = scroll.hasClients ? (scroll.position.viewportDimension / _Rows.rowHeight).floor() : 10;
     final alt = HardwareKeyboard.instance.isAltPressed;
     final VoidCallback? f = switch (k) {
-      LogicalKeyboardKey.arrowDown => () => _move1(1, range: _shift),
-      LogicalKeyboardKey.arrowUp => alt ? _up : () => _move1(-1, range: _shift),
+      LogicalKeyboardKey.arrowDown => () => _move1(1, range: _Rows._shift),
+      LogicalKeyboardKey.arrowUp => alt ? _up : () => _move1(-1, range: _Rows._shift),
       LogicalKeyboardKey.arrowLeft when alt => _goBack,
       LogicalKeyboardKey.arrowRight when alt => _goForward,
-      LogicalKeyboardKey.pageDown => () => _move1(page, range: _shift),
-      LogicalKeyboardKey.pageUp => () => _move1(-page, range: _shift),
-      LogicalKeyboardKey.home => () => _move1(-entries.length, range: _shift),
-      LogicalKeyboardKey.end => () => _move1(entries.length, range: _shift),
+      LogicalKeyboardKey.pageDown => () => _move1(page, range: _Rows._shift),
+      LogicalKeyboardKey.pageUp => () => _move1(-page, range: _Rows._shift),
+      LogicalKeyboardKey.home => () => _move1(-entries.length, range: _Rows._shift),
+      LogicalKeyboardKey.end => () => _move1(entries.length, range: _Rows._shift),
       LogicalKeyboardKey.enter when chosen.length == 1 => () => _enter(chosen.first),
       LogicalKeyboardKey.backspace => _goBack,
       LogicalKeyboardKey.escape => _none,
-      LogicalKeyboardKey.keyA when _ctrl => _all,
-      LogicalKeyboardKey.keyF when _ctrl => searchFocus.requestFocus,
+      LogicalKeyboardKey.keyA when _Rows._ctrl => _all,
+      LogicalKeyboardKey.keyF when _Rows._ctrl => searchFocus.requestFocus,
       LogicalKeyboardKey.f5 => _load,
       LogicalKeyboardKey.f2 when canChange && chosen.length == 1 => _rename,
       LogicalKeyboardKey.delete when canChange && selected.isNotEmpty => _delete,
@@ -460,7 +553,7 @@ class _FilesPageState extends State<FilesPage> {
                         ? Center(child: Text(tr('No folder in it'), style: ty.small))
                         : ListView.builder(
                             itemCount: folders!.length,
-                            itemExtent: rowHeight,
+                            itemExtent: _Rows.rowHeight,
                             itemBuilder: (_, i) => InkWell(
                               onTap: () => go(folders![i].path),
                               child: Padding(
@@ -546,8 +639,8 @@ class _FilesPageState extends State<FilesPage> {
         if (!(await names(parent(d))).containsKey(p.posix.basename(d))) await o.fs(t, 'fs_mkdir', {'path': d});
       }
       var before = 0;
-      for (final (i, (f, to)) in todo.indexed) {
-        void say(int n, int _) => o.log.progress('${i + 1} / ${todo.length}  ·  ${p.basename(f.path)}  ·  ${fileSize(before + n)} / ${fileSize(total)}', total == 0 ? null : (before + n) / total);
+      for (final (f, to) in todo) {
+        void say(int n, int _) => o.log.sending(pl(todo.length, '{n} file', '{n} files', '{n} fichier', '{n} fichiers'), before + n, total);
         say(0, 0);
         await o.sendFile(t, f, to, replace: replace, onBytes: say);
         before += f.lengthSync();
@@ -572,7 +665,7 @@ class _FilesPageState extends State<FilesPage> {
       o.log.step(tr('Download from "{name}": {what}', {'name': t.name, 'what': one ? l.first.path : pl(l.length, '{n} item', '{n} items', '{n} élément', '{n} éléments')}));
       try {
         if (one) {
-          await o.fetchFile(t, l.first.path, part, onBytes: (n, total) => o.log.progress('${l.first.name}: ${fileSize(n)} / ${fileSize(total)}', total == 0 ? null : n / total));
+          await o.fetchFile(t, l.first.path, part, onBytes: (n, total) => o.log.sending(l.first.name, n, total, down: true));
         } else {
           await o.fetchSelection(t, [for (final e in l) e.path], part);
         }
@@ -720,29 +813,96 @@ class _FilesPageState extends State<FilesPage> {
 
   @override
   Widget build(BuildContext context) {
-    final p = Palette.of(context);
     return TargetFrame(
       app,
       widget.project,
       t,
       section: 'files',
-      fill: Container(
-        clipBehavior: Clip.antiAlias,
-        decoration: BoxDecoration(color: p.surface, borderRadius: BorderRadius.circular(8), border: Border.all(color: p.rule)),
-        child: Focus(
-          focusNode: focus,
-          autofocus: true,
-          onKeyEvent: _key,
-          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _bar(),
-            _tools(),
-            Expanded(child: _list()),
-            _status(),
-          ]),
-        ),
-      ),
+      fill: LayoutBuilder(builder: (context, c) {
+        final room = c.maxWidth >= 800;
+        final both = this.both = room && app.settings.filesBothSides;
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Expanded(
+            child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              if (both) ...[
+                Expanded(child: _LocalPane(this)),
+                _between(),
+              ],
+              Expanded(child: _targetPane(both, room)),
+            ]),
+          ),
+        ]);
+      }),
     );
   }
+
+  void _bothSides(bool on) {
+    setState(() => app.settings.filesBothSides = on);
+    app.save();
+  }
+
+  /// Between the two sides: send, bring here, and whether both open the same folder.
+  Widget _between() {
+    final p = Palette.of(context);
+    return ListenableBuilder(
+      listenable: pc,
+      builder: (context, _) {
+        final send = canChange && writable && found == null && pc.chosen.isNotEmpty, bring = canChange && selected.isNotEmpty && pc.path.isNotEmpty;
+        Widget arrow(String key, IconData i, String tip, VoidCallback? f) => IconButton.filled(
+              key: ValueKey(key),
+              tooltip: tip,
+              onPressed: f,
+              style: IconButton.styleFrom(
+                  fixedSize: const Size(36, 36), backgroundColor: p.accent, foregroundColor: p.onAccent, disabledBackgroundColor: p.surface, disabledForegroundColor: p.faint,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6), side: BorderSide(color: f == null ? p.rule : p.accent))),
+              icon: Icon(i, size: 18),
+            );
+        return SizedBox(
+          width: 52,
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+            arrow('side-send', Icons.arrow_forward, tr('Send the selection to the target'), send ? () => _send([for (final e in pc.chosen) e.path], path) : null),
+            const SizedBox(height: 8),
+            arrow('side-bring', Icons.arrow_back, tr('Bring the selection to this PC'), bring ? () => _bring([for (final e in chosen) e.path], pc.path) : null),
+            const SizedBox(height: 20),
+            IconButton(
+              key: const ValueKey('side-link'),
+              tooltip: pc.linked ? tr('Both sides open the same folder. Click to browse them apart.') : tr('Open the same folder on both sides'),
+              isSelected: pc.linked,
+              color: pc.linked ? p.accent : p.muted,
+              onPressed: () {
+                pc.link(!pc.linked);
+                if (pc.linked) pc.follow(path);
+              },
+              icon: Icon(pc.linked ? Icons.link : Icons.link_off, size: 18),
+            ),
+          ]),
+        );
+      },
+    );
+  }
+
+  Widget _targetPane(bool both, bool room) => DragTarget<LocalDrag>(
+        onWillAcceptWithDetails: (_) => canChange && writable && found == null,
+        onAcceptWithDetails: (d) => _send(d.data.paths, path),
+        builder: (context, over, _) => _Pane(
+          over: over.isNotEmpty,
+          child: Focus(
+            focusNode: focus,
+            autofocus: true,
+            onKeyEvent: _key,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              if (room)
+                _PaneTitle(Icons.dns_outlined, t.name, note: t.baseUrl.replaceFirst(RegExp(r'^https?://'), ''), action: [
+                  SmallButton(key: const ValueKey('side-toggle'), both ? tr('Hide this PC') : tr('Show this PC'), onPressed: () => _bothSides(!both)),
+                ]),
+              _bar(),
+              _tools(),
+              Expanded(child: _list()),
+              _status(),
+            ]),
+          ),
+        ),
+      );
 
   Widget _bar() {
     final ty = Ty.of(context);
@@ -751,8 +911,10 @@ class _FilesPageState extends State<FilesPage> {
       padding: const EdgeInsets.fromLTRB(8, 8, 12, 8),
       child: LayoutBuilder(
         builder: (context, c) => Row(children: [
-          nav(Icons.arrow_back, tr('Back (Alt + ←)'), back.isEmpty ? null : _goBack, 'files-back'),
-          nav(Icons.arrow_forward, tr('Forward (Alt + →)'), forward.isEmpty ? null : _goForward, 'files-forward'),
+          if (c.maxWidth >= 440) ...[
+            nav(Icons.arrow_back, tr('Back (Alt + ←)'), back.isEmpty ? null : _goBack, 'files-back'),
+            nav(Icons.arrow_forward, tr('Forward (Alt + →)'), forward.isEmpty ? null : _goForward, 'files-forward'),
+          ],
           nav(Icons.arrow_upward, tr('Parent folder (Alt + ↑)'), path.isEmpty ? null : _up, 'files-up'),
           nav(Icons.refresh, tr('Refresh (F5)'), idle && !loading ? _load : null, 'files-refresh'),
           const SizedBox(width: 8),
@@ -766,7 +928,7 @@ class _FilesPageState extends State<FilesPage> {
           ),
           const SizedBox(width: 12),
           SizedBox(
-            width: c.maxWidth < 620 ? 150 : 240,
+            width: c.maxWidth < 620 ? 130 : 240,
             height: 36,
             child: TextField(
               key: const ValueKey('files-search'),
@@ -796,7 +958,7 @@ class _FilesPageState extends State<FilesPage> {
     final n = selected.length;
     final some = canChange && n > 0;
     return LayoutBuilder(builder: (context, c) {
-      final compact = c.maxWidth < 820;
+      final compact = c.maxWidth < 940;
       Widget b(String key, IconData i, String text, VoidCallback? f) => compact
           ? IconButton(key: ValueKey(key), tooltip: text, onPressed: f, icon: Icon(i, size: 18))
           : TextButton.icon(
@@ -824,37 +986,6 @@ class _FilesPageState extends State<FilesPage> {
     });
   }
 
-  static const _wDate = 148.0, _wSize = 96.0, _wType = 120.0;
-
-  Widget _head(bool narrow) {
-    final ty = Ty.of(context);
-    Widget h(SortBy b, String text, {bool right = false}) => InkWell(
-          key: ValueKey('files-sort-${b.name}'),
-          onTap: () => _sort(b),
-          child: Row(mainAxisAlignment: right ? MainAxisAlignment.end : MainAxisAlignment.start, children: [
-            Flexible(child: Text(text, style: ty.head(color: by == b ? ty.p.ink : null), overflow: TextOverflow.ellipsis)),
-            if (by == b) Icon(down ? Icons.arrow_drop_down : Icons.arrow_drop_up, size: 18, color: ty.p.ink),
-          ]),
-        );
-    final all = entries.isNotEmpty && selected.length == entries.length;
-    return Container(
-      height: 32,
-      padding: const EdgeInsets.only(left: 12, right: 20),
-      decoration: BoxDecoration(color: ty.p.sunken, border: Border.symmetric(horizontal: BorderSide(color: ty.p.rule))),
-      child: Row(children: [
-        SizedBox(
-          width: 28,
-          child: Checkbox(
-              key: const ValueKey('files-all'), tristate: true, value: all ? true : (selected.isEmpty ? false : null), onChanged: entries.isEmpty ? null : (_) => all ? _none() : _all()),
-        ),
-        Expanded(child: h(SortBy.name, tr('Name'))),
-        if (!narrow) SizedBox(width: _wType, child: h(SortBy.type, tr('Type'))),
-        SizedBox(width: _wDate, child: h(SortBy.date, tr('Modified'))),
-        SizedBox(width: _wSize, child: h(SortBy.size, tr('Size'), right: true)),
-      ]),
-    );
-  }
-
   Widget _list() {
     if (t.missingSettings().isNotEmpty) {
       return Center(child: EmptyState(icon: Icons.build_outlined, title: tr('Set up this target first'), text: tr('Missing: {list}.', {'list': t.missingSettings().join(', ')})));
@@ -866,7 +997,7 @@ class _FilesPageState extends State<FilesPage> {
     return LayoutBuilder(builder: (context, c) {
       final narrow = c.maxWidth < 700;
       return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        _head(narrow),
+        _head('files', narrow, c.maxWidth < 420),
         SizedBox(height: 2, child: loading ? const LinearProgressIndicator() : null),
         Expanded(
           child: entries.isEmpty
@@ -887,9 +1018,9 @@ class _FilesPageState extends State<FilesPage> {
                       child: ListView.builder(
                         key: const ValueKey('files-list'),
                         controller: scroll,
-                        itemExtent: rowHeight,
+                        itemExtent: _Rows.rowHeight,
                         itemCount: entries.length,
-                        itemBuilder: (_, i) => _row(entries[i], narrow),
+                        itemBuilder: (_, i) => _row(entries[i], narrow, c.maxWidth < 420),
                       ),
                     ),
                   ),
@@ -918,34 +1049,9 @@ class _FilesPageState extends State<FilesPage> {
     ];
   }
 
-  Widget _row(RemoteEntry e, bool narrow) {
-    final ty = Ty.of(context);
+  Widget _row(RemoteEntry e, bool narrow, bool tiny) {
     final on = selected.contains(e.path);
-    final small = ty.small.copyWith(fontSize: 13);
-    Widget body(bool over) => Container(
-          height: rowHeight,
-          padding: const EdgeInsets.only(left: 12, right: 20),
-          decoration: BoxDecoration(
-            color: over ? ty.p.accent.withValues(alpha: .20) : (on ? ty.p.accent.withValues(alpha: .11) : null),
-            border: Border(left: BorderSide(width: 0, color: Colors.transparent), top: BorderSide(color: cursor == e.path && focus.hasFocus ? ty.p.accent.withValues(alpha: .5) : Colors.transparent), bottom: BorderSide(color: cursor == e.path && focus.hasFocus ? ty.p.accent.withValues(alpha: .5) : ty.p.rule.withValues(alpha: .5))),
-          ),
-          child: Row(children: [
-            SizedBox(width: 28, child: Checkbox(value: on, onChanged: (_) => _pick(e, toggle: true))),
-            Icon(_icon(e), size: 18, color: e.folder ? ty.p.accent : ty.p.muted),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Row(children: [
-                Flexible(child: Text(e.name, style: ty.body.copyWith(fontSize: 13.5, height: 1.2), overflow: TextOverflow.ellipsis)),
-                if (e.secret) Padding(padding: const EdgeInsets.only(left: 8), child: Tooltip(message: tr('Holds secrets: neither shown nor changed here'), child: Icon(Icons.lock_outline, size: 14, color: ty.p.faint))),
-                if (e.readOnly) Padding(padding: const EdgeInsets.only(left: 8), child: Text(tr('read only'), style: ty.small)),
-                if (found != null) Flexible(child: Padding(padding: const EdgeInsets.only(left: 12), child: Text(e.parent.isEmpty ? '/' : e.parent, style: ty.small.copyWith(color: ty.p.faint), overflow: TextOverflow.ellipsis))),
-              ]),
-            ),
-            if (!narrow) SizedBox(width: _wType, child: Text(e.type, style: small, overflow: TextOverflow.ellipsis)),
-            SizedBox(width: _wDate, child: Text(dateTime(e.modified), style: ty.figure(size: 13, color: ty.p.muted))),
-            SizedBox(width: _wSize, child: Text(e.folder ? '' : fileSize(e.size), style: ty.figure(size: 13, color: ty.p.muted), textAlign: TextAlign.right)),
-          ]),
-        );
+    Widget body(bool over) => _line(e, narrow, tiny, over: over, mark: both ? targetMarks[e.name] : null, where: found == null ? null : (e.parent.isEmpty ? '/' : e.parent));
     final paths = on ? [for (final x in chosen) x.path] : [e.path];
     Widget row(bool over) => GestureDetector(
           key: ValueKey('file-${e.path}'),
@@ -963,41 +1069,21 @@ class _FilesPageState extends State<FilesPage> {
       data: paths,
       maxSimultaneousDrags: canChange ? 1 : 0,
       dragAnchorStrategy: pointerDragAnchorStrategy,
-      feedback: Material(
-        color: Colors.transparent,
-        child: Container(
-          margin: const EdgeInsets.only(left: 14, top: 10),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          decoration: BoxDecoration(color: ty.p.ink, borderRadius: BorderRadius.circular(6)),
-          child: Text(paths.length == 1 ? e.name : pl(paths.length, '{n} item', '{n} items', '{n} élément', '{n} éléments'), style: ty.small.copyWith(color: ty.p.bg)),
-        ),
-      ),
+      feedback: _Dragged(paths),
       child: row(false),
     );
     if (!e.folder || e.link) return drag;
-    return DragTarget<List<String>>(
-      onWillAcceptWithDetails: (d) => !d.data.contains(e.path),
-      onAcceptWithDetails: (d) => _moveTo(d.data, e.path),
-      builder: (_, over, _) => over.isEmpty ? drag : row(true),
+    // a file of the target dropped on a folder: moved into it; a file of this PC: sent into it
+    return DragTarget<LocalDrag>(
+      onWillAcceptWithDetails: (_) => canChange && found == null,
+      onAcceptWithDetails: (d) => _send(d.data.paths, e.path),
+      builder: (_, fromPc, _) => DragTarget<List<String>>(
+        onWillAcceptWithDetails: (d) => !d.data.contains(e.path),
+        onAcceptWithDetails: (d) => _moveTo(d.data, e.path),
+        builder: (_, over, _) => over.isEmpty && fromPc.isEmpty ? drag : row(true),
+      ),
     );
   }
-
-  static IconData _icon(RemoteEntry e) => e.link
-      ? Icons.link
-      : e.folder
-          ? Icons.folder
-          : switch (e.extension) {
-              'png' || 'jpg' || 'jpeg' || 'gif' || 'webp' || 'svg' || 'ico' || 'bmp' => Icons.image_outlined,
-              'php' || 'js' || 'ts' || 'css' || 'scss' || 'html' || 'htm' || 'json' || 'xml' || 'yml' || 'yaml' || 'sh' || 'vue' => Icons.code,
-              'zip' || 'gz' || 'rar' || '7z' || 'tar' => Icons.folder_zip_outlined,
-              'pdf' => Icons.picture_as_pdf_outlined,
-              'mp4' || 'mov' || 'avi' || 'webm' || 'mkv' => Icons.movie_outlined,
-              'mp3' || 'wav' || 'ogg' => Icons.audiotrack_outlined,
-              'sql' || 'sqlite' || 'db' => Icons.storage_outlined,
-              'xls' || 'xlsx' || 'csv' => Icons.table_chart_outlined,
-              'txt' || 'md' || 'log' || 'doc' || 'docx' => Icons.description_outlined,
-              _ => Icons.insert_drive_file_outlined,
-            };
 
   /// Under the list: how many, what is selected, the transfer running.
   Widget _status() {
@@ -1034,7 +1120,7 @@ class _FilesPageState extends State<FilesPage> {
                     overflow: TextOverflow.ellipsis),
               ),
               if (l.isNotEmpty) SmallButton(tr('Deselect'), onPressed: _none),
-              if (l.isEmpty && root != null) Flexible(child: Text(root!, style: ty.mono(size: 11.5, color: ty.p.faint), overflow: TextOverflow.ellipsis)),
+              if (l.isEmpty && root != null) Expanded(child: Text(root!, textAlign: TextAlign.right, style: ty.mono(size: 11.5, color: ty.p.faint), overflow: TextOverflow.ellipsis)),
             ]),
     );
   }
@@ -1042,7 +1128,9 @@ class _FilesPageState extends State<FilesPage> {
 
 /// The path as folders to click; files can be dropped on them.
 class _Crumbs extends StatelessWidget {
-  const _Crumbs(this.path, {required this.onOpen, this.onDrop});
+  const _Crumbs(this.path, {required this.onOpen, this.onDrop, this.root, this.id = 'crumb'});
+  final String? root; // the name of the top, the project folder if not said
+  final String id;
   final String path;
   final void Function(String) onOpen;
   final Future<void> Function(List<String> paths, String folder)? onDrop;
@@ -1053,7 +1141,7 @@ class _Crumbs extends StatelessWidget {
     final parts = path.isEmpty ? const <String>[] : path.split('/');
     Widget part(String text, String to, bool last) {
       Widget look(bool over) => InkWell(
-            key: ValueKey('crumb-$to'),
+            key: ValueKey('$id-$to'),
             borderRadius: BorderRadius.circular(4),
             onTap: last ? null : () => onOpen(to),
             child: Container(
@@ -1072,7 +1160,7 @@ class _Crumbs extends StatelessWidget {
         scrollDirection: Axis.horizontal,
         reverse: true, // the end of a long path is what matters
         child: Row(mainAxisSize: MainAxisSize.min, children: [
-        part(tr('Project folder'), '', parts.isEmpty),
+        part(root ?? tr('Project folder'), '', parts.isEmpty),
         for (final (i, x) in parts.indexed) ...[
           Icon(Icons.chevron_right, size: 16, color: ty.p.faint),
           part(x, parts.take(i + 1).join('/'), i == parts.length - 1),

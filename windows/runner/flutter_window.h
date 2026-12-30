@@ -33,6 +33,9 @@ class FlutterWindow : public Win32Window {
 
   // Files dropped from the Explorer.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> drop_channel_;
+
+  // The Windows dialogs (folder, open, save) and the Recycle Bin.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> shell_channel_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

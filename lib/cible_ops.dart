@@ -128,8 +128,7 @@ extension CibleOperations on Operations {
         part);
   }
 
-  void _bytes(String what, int done, int total) =>
-      log.progress('$what: ${fileSize(done)} / ${fileSize(total)}', total <= 0 ? null : done / total);
+  void _bytes(String what, int done, int total) => log.sending(what, done, total, down: true);
 
   /// A backup of the target on this PC. "zip": its database and its files with a manifest and checksums; "sql": its
   /// database alone. The target is only read; what was prepared there is removed at the end. A failure is recorded.
@@ -150,6 +149,7 @@ extension CibleOperations on Operations {
         log.step(format == 'sql'
             ? tr('Export of the database of "{name}" (.sql)', {'name': t.name})
             : tr('Complete export of "{name}" (.zip: database and files)', {'name': t.name}));
+        log.plan(const [Stage.prepare, Stage.download, Stage.check]);
         final st = await _cible(a, t, 'export');
         final db = (st['db'] as Map?)?.cast<String, dynamic>() ?? {};
         if (db['ok'] != true) {
@@ -177,8 +177,10 @@ extension CibleOperations on Operations {
             if (r['files'] != null) pl((r['files'] as num).toInt(), '{n} file', '{n} files', '{n} fichier', '{n} fichiers'),
             fileSize(size),
           ].join('  ·  '));
+          log.at(Stage.download);
           log.info(tr('Download to this PC…'));
           await a.download('${r['file']}', part, log.progress, params: {'job': '${r['id'] ?? job}'}, onBytes: (n, total) => _bytes(tr('Download'), n, total));
+          log.at(Stage.check);
           if ('${await sha256.bind(part.openRead()).first}' != '${r['sha256']}') throw AgentError(tr('The backup arrived damaged (its checksum differs): export again.'));
           if (format == 'sql') {
             await part.openRead().transform(gzip.decoder).pipe(dest.openWrite());
@@ -234,7 +236,7 @@ extension CibleOperations on Operations {
           if (ext.isEmpty) throw AgentError(tr('Only .zip and .sql files can be restored.'));
           final name = 'restore-${stamp(DateTime.now(), seconds: true)}-${randomHex(4)}.$ext';
           log.info(tr('Sending the backup ({mb}) by {transport}…', {'mb': mb(local.lengthSync()), 'transport': t.transport.label}));
-          await _withSender(t, (s) => s.deliver(a, local, name, log.progress));
+          await _withSender(t, (s) => s.deliver(a, local, name, log.progress, onBytes: (n, total) => log.sending(p.basename(local.path), n, total)));
           sent.add(name);
           params = {'file': name};
         } else {

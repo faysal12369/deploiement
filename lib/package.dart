@@ -6,6 +6,7 @@
 //   tables.json    CREATE TABLE of the tables whose structure is followed (see dpTablesApply in the agent)
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
@@ -56,7 +57,8 @@ class PackageBuilder {
   }
 
   /// Every file that a release carries, with its SHA-1 (nothing is zipped yet).
-  Future<ProjectScan> scan(Progress progress) async {
+  /// [own]: files made for this target (its config with its database settings), sent over what the target has.
+  Future<ProjectScan> scan(Progress progress, {Map<String, Uint8List> own = const {}}) async {
     final root = Directory(project.folder);
     if (!await root.exists()) throw AgentError(tr('Project folder not found: {path}', {'path': project.folder}));
     final skip = Patterns([...project.exclude, ...project.keep, '.deploy/', 'deploy-agent*.php']);
@@ -94,6 +96,12 @@ class PackageBuilder {
       scan.sources[rel] = src.path;
       scan.force.add(rel);
     }
+    for (final MapEntry(key: rel, value: bytes) in own.entries) {
+      scan.files[rel] = sha1.convert(bytes).toString();
+      scan.sources.remove(rel);
+      scan.contents[rel] = bytes;
+      if (!scan.force.contains(rel)) scan.force.add(rel);
+    }
     return scan;
   }
 
@@ -108,6 +116,11 @@ class PackageBuilder {
     for (final MapEntry(key: rel, value: src) in sc.sources.entries) {
       if (only != null && !only.contains(rel) && !sc.migrations.contains(rel)) continue;
       zip.addArchiveFile(ArchiveFile.bytes(rel, await File(src).readAsBytes()));
+      sent++;
+    }
+    for (final MapEntry(key: rel, value: bytes) in sc.contents.entries) {
+      if (only != null && !only.contains(rel)) continue;
+      zip.addArchiveFile(ArchiveFile.bytes(rel, bytes));
       sent++;
     }
 
@@ -170,6 +183,7 @@ class ProjectScan {
   final String migFolder;
   final files = <String, String>{}; // relative path → SHA-1
   final sources = <String, String>{}; // relative path → file on this PC
+  final contents = <String, Uint8List>{}; // relative path → content made for the target (never written on this PC)
   final migrations = <String>[];
   final force = <String>[];
 }
